@@ -1,19 +1,23 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prism_core::{
-    BAG_FULL_THRESHOLD_PCT, EngineError, EngineRunner, SafeInputController, StepOutcome,
-    select_gameplay_phase,
+    BAG_FULL_THRESHOLD_PCT, EngineError, EngineRunner, IDLE_PHASE_WAIT_MS, SafeInputController,
+    StepOutcome, select_gameplay_phase,
 };
 use prism_plugins_api::{GatherStrategy, PLUGIN_API_VERSION, StrategyAction, StubGatherStrategy};
 use prism_ports::{
     CaptureError, Clock, FrameBuffer, InputDriver, InputError, LogicalKey, MouseButton, RunSignal,
     ScreenCapture, SignalState, WaitOutcome, WindowError, WindowId, WindowInfo, WindowManager,
 };
-use prism_protocol::{AppConfig, GameplayPhase, LifecycleState, LogLevel, MacroCommand, RunMode};
-use prism_vision::{GameFacts, StubVisionPipeline};
+use prism_protocol::{
+    AppConfig, GameplayPhase, IpcError, IpcErrorCode, LifecycleState, LogLevel, MacroCommand,
+    RunMode,
+};
+use prism_vision::{GameFacts, StubVisionPipeline, VisionError, VisionPipeline};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DriverEvent {
@@ -145,6 +149,7 @@ impl InputDriver for TestInputDriver {
 enum ClockFault {
     Stop,
     Pause,
+    Panic,
 }
 
 struct TestClock {
@@ -204,6 +209,9 @@ impl Clock for TestClock {
                 ClockFault::Pause => {
                     signal.request_pause();
                     WaitOutcome::Paused
+                }
+                ClockFault::Panic => {
+                    panic!("injected mid-tick runner panic");
                 }
             };
         }
@@ -721,4 +729,177 @@ fn engine_runner_apply_command_and_update_config() {
     let stopped = runner.apply_command(MacroCommand::Stop).unwrap();
     assert_eq!(stopped.lifecycle, LifecycleState::Idle);
     assert_eq!(stopped.phase, GameplayPhase::Idle);
+}
+
+struct ScriptedVisionPipeline {
+    facts: VecDeque<GameFacts>,
+}
+
+impl ScriptedVisionPipeline {
+    fn new(facts: impl IntoIterator<Item = GameFacts>) -> Self {
+        Self {
+            facts: facts.into_iter().collect(),
+        }
+    }
+}
+
+impl VisionPipeline for ScriptedVisionPipeline {
+    fn analyze(&mut self, _frame: &FrameBuffer) -> Result<GameFacts, VisionError> {
+        Ok(self.facts.pop_front().unwrap_or_default())
+    }
+}
+
+#[test]
+fn engine_runner_drop_releases_held_keys_on_mid_tick_panic() {
+    let (mut runner, clock, handle, _, _) = build_stub_runner(AppConfig::default());
+    runner.start().unwrap();
+    clock.schedule_fault(80, ClockFault::Panic);
+
+    let unwind = catch_unwind(AssertUnwindSafe(move || {
+        let _ = runner.tick();
+    }));
+
+    assert!(unwind.is_err(), "mid-tick panic must unwind");
+    assert!(
+        handle.held_keys_is_empty(),
+        "Dropping EngineRunner on panic unwind must release all held keys"
+    );
+    assert_eq!(
+        handle.events(),
+        vec![
+            (0, DriverEvent::KeyDown(LogicalKey::W)),
+            (80, DriverEvent::KeyUp(LogicalKey::W)),
+        ]
+    );
+}
+
+#[test]
+fn engine_runner_non_gathering_phases_emit_zero_movement_keys() {
+    let clock = TestClock::new();
+    let (driver, handle) = TestInputDriver::new(Arc::clone(&clock));
+    let controller = SafeInputController::new(driver, Arc::clone(&clock));
+
+    let scripted_facts = [
+        (
+            GameFacts {
+                is_disconnected: true,
+                ..GameFacts::default()
+            },
+            GameplayPhase::Reconnecting,
+        ),
+        (
+            GameFacts {
+                is_dead: true,
+                ..GameFacts::default()
+            },
+            GameplayPhase::Recovering,
+        ),
+        (
+            GameFacts {
+                is_converting: true,
+                ..GameFacts::default()
+            },
+            GameplayPhase::Converting,
+        ),
+        (
+            GameFacts {
+                bag_fill_pct: 98.0,
+                ..GameFacts::default()
+            },
+            GameplayPhase::ReturningToHive,
+        ),
+    ];
+
+    let vision = ScriptedVisionPipeline::new(scripted_facts.iter().map(|(f, _)| f.clone()));
+    let mut runner = EngineRunner::new(
+        controller,
+        TestScreenCapture::new(Arc::clone(&clock)),
+        TestWindowManager::new(true, true),
+        vision,
+        StubGatherStrategy::new(),
+        AppConfig::default(),
+        RunMode::DryRun,
+    )
+    .unwrap();
+
+    runner.start().unwrap();
+
+    for (_, expected_phase) in scripted_facts {
+        let report = runner.tick().unwrap();
+        assert_eq!(report.step_outcome, StepOutcome::Completed);
+        assert_eq!(report.snapshot.phase, expected_phase);
+        assert_eq!(
+            report.action_executed,
+            Some(StrategyAction::Wait {
+                duration_ms: IDLE_PHASE_WAIT_MS,
+            })
+        );
+        assert_eq!(report.snapshot.held_key_count, 0);
+        assert_eq!(handle.key_down_count(), 0);
+    }
+
+    assert_eq!(runner.snapshot().virtual_ms, IDLE_PHASE_WAIT_MS * 4);
+    assert!(handle.held_keys_is_empty());
+}
+
+#[test]
+fn engine_runner_ipc_error_conversion_is_sanitized() {
+    let cases = [
+        (
+            EngineError::InvalidTransition {
+                from: LifecycleState::Idle,
+                action: "pause",
+            },
+            IpcErrorCode::InvalidState,
+        ),
+        (
+            EngineError::UnsupportedStrategyVersion {
+                strategy_id: "plugin.v99".to_owned(),
+                found: 99,
+                expected: PLUGIN_API_VERSION,
+            },
+            IpcErrorCode::InternalError,
+        ),
+        (
+            EngineError::Capture(CaptureError::CaptureFailed(
+                "C:\\internal\\driver\\panic_trace".to_owned(),
+            )),
+            IpcErrorCode::BackendUnavailable,
+        ),
+        (
+            EngineError::Window(WindowError::FocusFailed(
+                "C:\\Windows\\System32\\user32.dll".to_owned(),
+            )),
+            IpcErrorCode::BackendUnavailable,
+        ),
+        (
+            EngineError::Vision(VisionError::InvalidFrameDimensions {
+                width: 0,
+                height: 0,
+            }),
+            IpcErrorCode::InternalError,
+        ),
+        (
+            EngineError::Input(InputError::SynthesisFailed(
+                "panic at crates/prism-core/src/input.rs:42".to_owned(),
+            )),
+            IpcErrorCode::InternalError,
+        ),
+    ];
+
+    for (err, expected_code) in cases {
+        let ipc: IpcError = err.into();
+        assert_eq!(ipc.code, expected_code);
+        assert!(
+            !ipc.message.trim().is_empty(),
+            "user-facing IPC message must be non-empty"
+        );
+        assert!(
+            !ipc.message.contains("C:\\")
+                && !ipc.message.contains("/src/")
+                && !ipc.message.contains("panic"),
+            "user-facing message must not expose raw paths or panic traces: {}",
+            ipc.message
+        );
+    }
 }

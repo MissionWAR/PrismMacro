@@ -334,40 +334,7 @@ where
             let allow_focus_recheck =
                 interrupted == SignalState::FocusLost && !self.config.auto_pause_on_focus_loss;
             if !allow_focus_recheck {
-                self.input.release_all_held();
-                match interrupted {
-                    SignalState::Stopped => {
-                        self.lifecycle = LifecycleState::Idle;
-                        self.phase = GameplayPhase::Idle;
-                        logs.push(LogEvent::new(
-                            self.input.now_ms(),
-                            LogLevel::Info,
-                            LOG_TARGET_ENGINE,
-                            "Macro stopped via external signal.",
-                        ));
-                    }
-                    SignalState::Paused => {
-                        self.lifecycle = LifecycleState::Paused;
-                        logs.push(LogEvent::new(
-                            self.input.now_ms(),
-                            LogLevel::Info,
-                            LOG_TARGET_ENGINE,
-                            "Macro paused via external signal.",
-                        ));
-                    }
-                    SignalState::FocusLost => {
-                        if self.config.auto_pause_on_focus_loss {
-                            self.lifecycle = LifecycleState::Paused;
-                        }
-                        logs.push(LogEvent::new(
-                            self.input.now_ms(),
-                            LogLevel::Warn,
-                            LOG_TARGET_ENGINE,
-                            "Game window focus lost; held inputs released.",
-                        ));
-                    }
-                    SignalState::Running => {}
-                }
+                self.apply_interruption(interrupted, None, &mut logs);
                 return Ok(EngineTickReport {
                     snapshot: self.snapshot(),
                     step_outcome: StepOutcome::Interrupted(interrupted),
@@ -380,16 +347,11 @@ where
         // Fail-closed window guard before capturing or issuing any input
         let Some(window) = self.window_manager.find_game_window()? else {
             self.signal.notify_focus_lost();
-            self.input.release_all_held();
-            if self.config.auto_pause_on_focus_loss {
-                self.lifecycle = LifecycleState::Paused;
-            }
-            logs.push(LogEvent::new(
-                self.input.now_ms(),
-                LogLevel::Warn,
-                LOG_TARGET_ENGINE,
-                "Roblox game window not found; zero input emitted.",
-            ));
+            self.apply_interruption(
+                SignalState::FocusLost,
+                Some("Roblox game window not found; zero input emitted."),
+                &mut logs,
+            );
             return Ok(EngineTickReport {
                 snapshot: self.snapshot(),
                 step_outcome: StepOutcome::Interrupted(SignalState::FocusLost),
@@ -400,16 +362,11 @@ where
 
         if !self.window_manager.is_foreground(window.id)? {
             self.signal.notify_focus_lost();
-            self.input.release_all_held();
-            if self.config.auto_pause_on_focus_loss {
-                self.lifecycle = LifecycleState::Paused;
-            }
-            logs.push(LogEvent::new(
-                self.input.now_ms(),
-                LogLevel::Warn,
-                LOG_TARGET_ENGINE,
-                "Roblox game window is not foreground; zero input emitted.",
-            ));
+            self.apply_interruption(
+                SignalState::FocusLost,
+                Some("Roblox game window is not foreground; zero input emitted."),
+                &mut logs,
+            );
             return Ok(EngineTickReport {
                 snapshot: self.snapshot(),
                 step_outcome: StepOutcome::Interrupted(SignalState::FocusLost),
@@ -447,40 +404,7 @@ where
         };
 
         if let Some(interrupted) = post_interrupt {
-            self.input.release_all_held();
-            match interrupted {
-                SignalState::Stopped => {
-                    self.lifecycle = LifecycleState::Idle;
-                    self.phase = GameplayPhase::Idle;
-                    logs.push(LogEvent::new(
-                        self.input.now_ms(),
-                        LogLevel::Info,
-                        LOG_TARGET_ENGINE,
-                        "Macro stopped mid-tick; all held inputs released.",
-                    ));
-                }
-                SignalState::Paused => {
-                    self.lifecycle = LifecycleState::Paused;
-                    logs.push(LogEvent::new(
-                        self.input.now_ms(),
-                        LogLevel::Info,
-                        LOG_TARGET_ENGINE,
-                        "Macro paused mid-tick; all held inputs released.",
-                    ));
-                }
-                SignalState::FocusLost => {
-                    if self.config.auto_pause_on_focus_loss {
-                        self.lifecycle = LifecycleState::Paused;
-                    }
-                    logs.push(LogEvent::new(
-                        self.input.now_ms(),
-                        LogLevel::Warn,
-                        LOG_TARGET_ENGINE,
-                        "Game window lost focus mid-tick; all held inputs released.",
-                    ));
-                }
-                SignalState::Running => {}
-            }
+            self.apply_interruption(interrupted, None, &mut logs);
         }
 
         Ok(EngineTickReport {
@@ -489,5 +413,47 @@ where
             action_executed: Some(action),
             logs,
         })
+    }
+
+    fn apply_interruption(
+        &mut self,
+        state: SignalState,
+        custom_message: Option<&str>,
+        logs: &mut Vec<LogEvent>,
+    ) {
+        self.input.release_all_held();
+        match state {
+            SignalState::Stopped => {
+                self.lifecycle = LifecycleState::Idle;
+                self.phase = GameplayPhase::Idle;
+                logs.push(LogEvent::new(
+                    self.input.now_ms(),
+                    LogLevel::Info,
+                    LOG_TARGET_ENGINE,
+                    custom_message.unwrap_or("Macro stopped; all held inputs released."),
+                ));
+            }
+            SignalState::Paused => {
+                self.lifecycle = LifecycleState::Paused;
+                logs.push(LogEvent::new(
+                    self.input.now_ms(),
+                    LogLevel::Info,
+                    LOG_TARGET_ENGINE,
+                    custom_message.unwrap_or("Macro paused; all held inputs released."),
+                ));
+            }
+            SignalState::FocusLost => {
+                if self.config.auto_pause_on_focus_loss {
+                    self.lifecycle = LifecycleState::Paused;
+                }
+                logs.push(LogEvent::new(
+                    self.input.now_ms(),
+                    LogLevel::Warn,
+                    LOG_TARGET_ENGINE,
+                    custom_message.unwrap_or("Game window focus lost; all held inputs released."),
+                ));
+            }
+            SignalState::Running => {}
+        }
     }
 }
