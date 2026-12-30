@@ -107,7 +107,9 @@ dependencies = [
  "prism-ports",
  "prism-protocol",
  "prism-vision",
+ "tempfile",
  "thiserror",
+ "toml",
  "tracing",
 ]
 
