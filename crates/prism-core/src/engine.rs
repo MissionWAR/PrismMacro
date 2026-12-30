@@ -1,15 +1,16 @@
-//! Hierarchical Lifecycle/Gameplay FSM and focus-guarded engine runner.
+//! Hierarchical Lifecycle/Gameplay FSM, focus-guarded engine runner, and sanitized
+//! domain-to-IPC error mapping.
 
 use std::sync::Arc;
 
-use prism_plugins_api::{GatherStrategy, StrategyAction};
+use prism_plugins_api::{GatherStrategy, PLUGIN_API_VERSION, StrategyAction};
 use prism_ports::{
     CaptureError, Clock, InputDriver, InputError, RunSignal, ScreenCapture, SignalState,
     WindowError, WindowManager,
 };
 use prism_protocol::{
     AppConfig, EngineSnapshot, GameplayPhase, IpcError, IpcErrorCode, LifecycleState, LogEvent,
-    MacroCommand, RunMode,
+    LogLevel, MacroCommand, RunMode,
 };
 use prism_vision::{GameFacts, VisionError, VisionPipeline};
 use thiserror::Error;
@@ -25,37 +26,81 @@ pub const DEFAULT_ACTIVE_FIELD: &str = "default-field";
 /// Safe wait slice (ms) executed during non-gathering phases so no stray movement keys are emitted.
 pub const IDLE_PHASE_WAIT_MS: u64 = 100;
 
+const LOG_TARGET_ENGINE: &str = "prism_core::engine";
+
 /// Domain errors returned by [`EngineRunner`].
 #[derive(Debug, Error)]
 pub enum EngineError {
+    /// Attempted a lifecycle transition disallowed from the current [`LifecycleState`].
     #[error("cannot {action} macro while lifecycle state is {from:?}")]
     InvalidTransition {
         from: LifecycleState,
         action: &'static str,
     },
+    /// Supplied [`GatherStrategy`] targets an incompatible plugin ABI version.
     #[error("gathering strategy '{strategy_id}' targets plugin API v{found}, expected v{expected}")]
     UnsupportedStrategyVersion {
         strategy_id: String,
         found: u32,
         expected: u32,
     },
+    /// Screen capture adapter error.
     #[error("screen capture error: {0}")]
     Capture(#[from] CaptureError),
+    /// Vision pipeline analysis error.
     #[error("vision pipeline error: {0}")]
     Vision(#[from] VisionError),
+    /// Safe input driver synthesis error.
     #[error("input controller error: {0}")]
     Input(#[from] InputError),
+    /// Window manager lookup or focus inspection error.
     #[error("window manager error: {0}")]
     Window(#[from] WindowError),
 }
 
 impl From<EngineError> for IpcError {
-    fn from(_err: EngineError) -> Self {
-        IpcError::new(IpcErrorCode::InternalError, "")
+    fn from(err: EngineError) -> Self {
+        match err {
+            EngineError::InvalidTransition { from, action } => IpcError::new(
+                IpcErrorCode::InvalidState,
+                format!("Cannot {action} macro while lifecycle state is {from:?}."),
+            ),
+            EngineError::UnsupportedStrategyVersion {
+                strategy_id,
+                found,
+                expected,
+            } => IpcError::new(
+                IpcErrorCode::InternalError,
+                "The selected gathering strategy is incompatible with this version of Prism Macro.",
+            )
+            .with_details(format!(
+                "strategy={strategy_id} found_api_version={found} expected_api_version={expected}"
+            )),
+            EngineError::Capture(cause) => IpcError::new(
+                IpcErrorCode::BackendUnavailable,
+                "Unable to capture a frame from the Roblox game window.",
+            )
+            .with_details(cause.to_string()),
+            EngineError::Window(cause) => IpcError::new(
+                IpcErrorCode::BackendUnavailable,
+                "Unable to access the Roblox game window.",
+            )
+            .with_details(cause.to_string()),
+            EngineError::Vision(cause) => IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unable to analyze the captured game frame.",
+            )
+            .with_details(cause.to_string()),
+            EngineError::Input(cause) => IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unable to dispatch macro input safely.",
+            )
+            .with_details(cause.to_string()),
+        }
     }
 }
 
-/// Telemetry and outcome emitted by a single [`EngineRunner::tick`] step.
+/// Telemetry, step outcome, executed intent, and structured logs produced by one [`EngineRunner::tick`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineTickReport {
     pub snapshot: EngineSnapshot,
@@ -65,8 +110,23 @@ pub struct EngineTickReport {
 }
 
 /// Evaluates the deterministic inner Gameplay phase priority ladder from [`GameFacts`].
-pub fn select_gameplay_phase(_facts: &GameFacts, _requires_hive_claim: bool) -> GameplayPhase {
-    GameplayPhase::Idle
+///
+/// Priority order:
+/// `Reconnecting > Recovering > ClaimingHive > Converting > ReturningToHive > Gathering`.
+pub fn select_gameplay_phase(facts: &GameFacts, requires_hive_claim: bool) -> GameplayPhase {
+    if facts.is_disconnected {
+        GameplayPhase::Reconnecting
+    } else if facts.is_dead {
+        GameplayPhase::Recovering
+    } else if requires_hive_claim && facts.hive_slot.is_none() {
+        GameplayPhase::ClaimingHive
+    } else if facts.is_converting {
+        GameplayPhase::Converting
+    } else if facts.bag_fill_pct >= BAG_FULL_THRESHOLD_PCT {
+        GameplayPhase::ReturningToHive
+    } else {
+        GameplayPhase::Gathering
+    }
 }
 
 /// Hierarchical Lifecycle/Gameplay macro engine owning [`SafeInputController`] exclusively.
@@ -79,17 +139,17 @@ pub struct EngineRunner<
     G: GatherStrategy,
 > {
     input: SafeInputController<I, C>,
-    _capture: S,
-    _window_manager: W,
-    _vision: V,
+    capture: S,
+    window_manager: W,
+    vision: V,
     strategy: G,
     config: AppConfig,
     run_mode: RunMode,
     lifecycle: LifecycleState,
     phase: GameplayPhase,
     tick_count: u64,
-    _active_field: String,
-    _requires_hive_claim: bool,
+    active_field: String,
+    requires_hive_claim: bool,
     signal: Arc<RunSignal>,
 }
 
@@ -102,6 +162,7 @@ where
     V: VisionPipeline,
     G: GatherStrategy,
 {
+    /// Constructs a new `EngineRunner` after verifying `strategy.api_version() == PLUGIN_API_VERSION`.
     pub fn new(
         input: SafeInputController<I, C>,
         capture: S,
@@ -111,43 +172,61 @@ where
         config: AppConfig,
         run_mode: RunMode,
     ) -> Result<Self, EngineError> {
+        let found_version = strategy.api_version();
+        if found_version != PLUGIN_API_VERSION {
+            return Err(EngineError::UnsupportedStrategyVersion {
+                strategy_id: strategy.id().to_owned(),
+                found: found_version,
+                expected: PLUGIN_API_VERSION,
+            });
+        }
+
+        let signal = Arc::new(RunSignal::new());
+        signal.request_stop();
+
         Ok(Self {
             input,
-            _capture: capture,
-            _window_manager: window_manager,
-            _vision: vision,
+            capture,
+            window_manager,
+            vision,
             strategy,
             config,
             run_mode,
             lifecycle: LifecycleState::Idle,
             phase: GameplayPhase::Idle,
             tick_count: 0,
-            _active_field: DEFAULT_ACTIVE_FIELD.to_owned(),
-            _requires_hive_claim: false,
-            signal: Arc::new(RunSignal::new()),
+            active_field: DEFAULT_ACTIVE_FIELD.to_owned(),
+            requires_hive_claim: false,
+            signal,
         })
     }
 
+    /// Returns a cloned handle to the runner's shared [`RunSignal`].
     pub fn signal(&self) -> Arc<RunSignal> {
         Arc::clone(&self.signal)
     }
 
+    /// Returns the currently active [`AppConfig`].
     pub fn config(&self) -> &AppConfig {
         &self.config
     }
 
+    /// Returns the current outer [`LifecycleState`].
     pub fn lifecycle(&self) -> LifecycleState {
         self.lifecycle
     }
 
+    /// Returns the current inner [`GameplayPhase`].
     pub fn phase(&self) -> GameplayPhase {
         self.phase
     }
 
+    /// Returns the number of keys and mouse buttons currently held by [`SafeInputController`].
     pub fn held_key_count(&self) -> usize {
         self.input.held_count()
     }
 
+    /// Produces an immutable [`EngineSnapshot`] reflecting current engine state.
     pub fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
             lifecycle: self.lifecycle,
@@ -156,42 +235,259 @@ where
             dry_run: matches!(self.run_mode, RunMode::DryRun),
             virtual_ms: self.input.now_ms(),
             tick_count: self.tick_count,
-            held_key_count: self.input.held_count() as u32,
+            held_key_count: u32::try_from(self.input.held_count()).unwrap_or(u32::MAX),
             active_profile: self.config.profile_name.clone(),
             active_strategy_id: self.strategy.id().to_owned(),
         }
     }
 
+    /// Transitions `Idle -> Starting -> Running`, notifies the strategy, and arms `RunSignal`.
     pub fn start(&mut self) -> Result<EngineSnapshot, EngineError> {
+        if self.lifecycle != LifecycleState::Idle {
+            return Err(EngineError::InvalidTransition {
+                from: self.lifecycle,
+                action: "start",
+            });
+        }
+
+        self.lifecycle = LifecycleState::Starting;
+        self.phase = GameplayPhase::Gathering;
+        self.strategy.on_enter_field(&self.active_field);
+        self.signal.request_run();
+        self.lifecycle = LifecycleState::Running;
         Ok(self.snapshot())
     }
 
+    /// Transitions `Running -> Paused` and immediately releases all held inputs.
     pub fn pause(&mut self) -> Result<EngineSnapshot, EngineError> {
+        if self.lifecycle != LifecycleState::Running {
+            return Err(EngineError::InvalidTransition {
+                from: self.lifecycle,
+                action: "pause",
+            });
+        }
+
+        self.signal.request_pause();
+        self.input.release_all_held();
+        self.lifecycle = LifecycleState::Paused;
         Ok(self.snapshot())
     }
 
+    /// Transitions `Paused -> Running` and re-arms `RunSignal`.
     pub fn resume(&mut self) -> Result<EngineSnapshot, EngineError> {
+        if self.lifecycle != LifecycleState::Paused {
+            return Err(EngineError::InvalidTransition {
+                from: self.lifecycle,
+                action: "resume",
+            });
+        }
+
+        self.signal.request_run();
+        self.lifecycle = LifecycleState::Running;
         Ok(self.snapshot())
     }
 
+    /// Emergency or normal stop: releases all held inputs and transitions to `Idle` (idempotent).
     pub fn stop(&mut self) -> EngineSnapshot {
+        self.signal.request_stop();
+        self.input.release_all_held();
+        if self.lifecycle != LifecycleState::Idle {
+            self.lifecycle = LifecycleState::Stopping;
+            self.lifecycle = LifecycleState::Idle;
+        }
+        self.phase = GameplayPhase::Idle;
         self.snapshot()
     }
 
-    pub fn update_config(&mut self, _config: AppConfig) -> EngineSnapshot {
+    /// Replaces the active [`AppConfig`] and returns the updated snapshot.
+    pub fn update_config(&mut self, config: AppConfig) -> EngineSnapshot {
+        self.config = config;
         self.snapshot()
     }
 
-    pub fn apply_command(&mut self, _cmd: MacroCommand) -> Result<EngineSnapshot, EngineError> {
-        Ok(self.snapshot())
+    /// Dispatches a [`MacroCommand`] against the engine lifecycle or configuration.
+    pub fn apply_command(&mut self, cmd: MacroCommand) -> Result<EngineSnapshot, EngineError> {
+        match cmd {
+            MacroCommand::Start => self.start(),
+            MacroCommand::Pause => self.pause(),
+            MacroCommand::Resume => self.resume(),
+            MacroCommand::Stop => Ok(self.stop()),
+            MacroCommand::UpdateConfig(cfg) => Ok(self.update_config(cfg)),
+        }
     }
 
+    /// Executes a single focus-guarded capture -> vision -> priority -> strategy -> input tick.
     pub fn tick(&mut self) -> Result<EngineTickReport, EngineError> {
+        let mut logs = Vec::new();
+
+        if self.lifecycle != LifecycleState::Running {
+            return Ok(EngineTickReport {
+                snapshot: self.snapshot(),
+                step_outcome: StepOutcome::Interrupted(self.signal.state()),
+                action_executed: None,
+                logs,
+            });
+        }
+
+        // Pre-tick signal check (allowing auto-recovery from FocusLost when auto-pause is disabled)
+        if let Some(interrupted) = self.signal.interrupted_state() {
+            let allow_focus_recheck =
+                interrupted == SignalState::FocusLost && !self.config.auto_pause_on_focus_loss;
+            if !allow_focus_recheck {
+                self.input.release_all_held();
+                match interrupted {
+                    SignalState::Stopped => {
+                        self.lifecycle = LifecycleState::Idle;
+                        self.phase = GameplayPhase::Idle;
+                        logs.push(LogEvent::new(
+                            self.input.now_ms(),
+                            LogLevel::Info,
+                            LOG_TARGET_ENGINE,
+                            "Macro stopped via external signal.",
+                        ));
+                    }
+                    SignalState::Paused => {
+                        self.lifecycle = LifecycleState::Paused;
+                        logs.push(LogEvent::new(
+                            self.input.now_ms(),
+                            LogLevel::Info,
+                            LOG_TARGET_ENGINE,
+                            "Macro paused via external signal.",
+                        ));
+                    }
+                    SignalState::FocusLost => {
+                        if self.config.auto_pause_on_focus_loss {
+                            self.lifecycle = LifecycleState::Paused;
+                        }
+                        logs.push(LogEvent::new(
+                            self.input.now_ms(),
+                            LogLevel::Warn,
+                            LOG_TARGET_ENGINE,
+                            "Game window focus lost; held inputs released.",
+                        ));
+                    }
+                    SignalState::Running => {}
+                }
+                return Ok(EngineTickReport {
+                    snapshot: self.snapshot(),
+                    step_outcome: StepOutcome::Interrupted(interrupted),
+                    action_executed: None,
+                    logs,
+                });
+            }
+        }
+
+        // Fail-closed window guard before capturing or issuing any input
+        let Some(window) = self.window_manager.find_game_window()? else {
+            self.signal.notify_focus_lost();
+            self.input.release_all_held();
+            if self.config.auto_pause_on_focus_loss {
+                self.lifecycle = LifecycleState::Paused;
+            }
+            logs.push(LogEvent::new(
+                self.input.now_ms(),
+                LogLevel::Warn,
+                LOG_TARGET_ENGINE,
+                "Roblox game window not found; zero input emitted.",
+            ));
+            return Ok(EngineTickReport {
+                snapshot: self.snapshot(),
+                step_outcome: StepOutcome::Interrupted(SignalState::FocusLost),
+                action_executed: None,
+                logs,
+            });
+        };
+
+        if !self.window_manager.is_foreground(window.id)? {
+            self.signal.notify_focus_lost();
+            self.input.release_all_held();
+            if self.config.auto_pause_on_focus_loss {
+                self.lifecycle = LifecycleState::Paused;
+            }
+            logs.push(LogEvent::new(
+                self.input.now_ms(),
+                LogLevel::Warn,
+                LOG_TARGET_ENGINE,
+                "Roblox game window is not foreground; zero input emitted.",
+            ));
+            return Ok(EngineTickReport {
+                snapshot: self.snapshot(),
+                step_outcome: StepOutcome::Interrupted(SignalState::FocusLost),
+                action_executed: None,
+                logs,
+            });
+        }
+
+        // If focus returned while auto_pause_on_focus_loss == false, clear stale FocusLost state
+        if self.signal.state() == SignalState::FocusLost {
+            self.signal.request_run();
+        }
+
+        // Capture + Vision + Priority Arbitrator
+        let frame = self.capture.capture_client_frame(window.id)?;
+        let facts = self.vision.analyze(&frame)?;
+        self.phase = select_gameplay_phase(&facts, self.requires_hive_claim);
+
+        // Dispatch strategy intent strictly during Gathering; safe wait slice otherwise
+        let action = if self.phase == GameplayPhase::Gathering {
+            self.strategy.next_step(Some(&frame), &facts)
+        } else {
+            StrategyAction::Wait {
+                duration_ms: IDLE_PHASE_WAIT_MS,
+            }
+        };
+
+        let step_outcome = self.input.execute_strategy_action(action, &self.signal)?;
+        self.tick_count = self.tick_count.saturating_add(1);
+
+        // Post-step interrupt synchronization
+        let post_interrupt = match step_outcome {
+            StepOutcome::Interrupted(state) => Some(state),
+            StepOutcome::Completed => self.signal.interrupted_state(),
+        };
+
+        if let Some(interrupted) = post_interrupt {
+            self.input.release_all_held();
+            match interrupted {
+                SignalState::Stopped => {
+                    self.lifecycle = LifecycleState::Idle;
+                    self.phase = GameplayPhase::Idle;
+                    logs.push(LogEvent::new(
+                        self.input.now_ms(),
+                        LogLevel::Info,
+                        LOG_TARGET_ENGINE,
+                        "Macro stopped mid-tick; all held inputs released.",
+                    ));
+                }
+                SignalState::Paused => {
+                    self.lifecycle = LifecycleState::Paused;
+                    logs.push(LogEvent::new(
+                        self.input.now_ms(),
+                        LogLevel::Info,
+                        LOG_TARGET_ENGINE,
+                        "Macro paused mid-tick; all held inputs released.",
+                    ));
+                }
+                SignalState::FocusLost => {
+                    if self.config.auto_pause_on_focus_loss {
+                        self.lifecycle = LifecycleState::Paused;
+                    }
+                    logs.push(LogEvent::new(
+                        self.input.now_ms(),
+                        LogLevel::Warn,
+                        LOG_TARGET_ENGINE,
+                        "Game window lost focus mid-tick; all held inputs released.",
+                    ));
+                }
+                SignalState::Running => {}
+            }
+        }
+
         Ok(EngineTickReport {
             snapshot: self.snapshot(),
-            step_outcome: StepOutcome::Interrupted(SignalState::Stopped),
-            action_executed: None,
-            logs: Vec::new(),
+            step_outcome,
+            action_executed: Some(action),
+            logs,
         })
     }
 }

@@ -334,7 +334,7 @@ fn build_stub_runner(
     let capture = TestScreenCapture::new(Arc::clone(&clock));
     let window_manager = TestWindowManager::new(true, true);
 
-    let runner = EngineRunner::new(
+    let runner = match EngineRunner::new(
         controller,
         capture.clone(),
         window_manager.clone(),
@@ -342,8 +342,10 @@ fn build_stub_runner(
         StubGatherStrategy::new(),
         config,
         RunMode::DryRun,
-    )
-    .unwrap();
+    ) {
+        Ok(runner) => runner,
+        Err(err) => panic!("StubGatherStrategy must match PLUGIN_API_VERSION: {err}"),
+    };
 
     (runner, clock, handle, window_manager, capture)
 }
