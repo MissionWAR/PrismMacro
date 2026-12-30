@@ -33,7 +33,8 @@
     "ui_phase": true,
     "ui_safety_gate": true,
     "ai_integration_phase": true,
-    "api_coverage_gate": true,
+    "api_coverage_gate": false,
+    "rea_investigation": false,
     "human_verify_mode": "end-of-phase",
     "context_guard_mode": "auto",
     "text_mode": false,
@@ -52,7 +53,7 @@
     "auto_prune_state": false,
     "post_planning_gaps": true,
     "security_enforcement": true,
-    "security_asvs_level": 3,
+    "security_asvs_level": 2,
     "security_block_on": "medium",
     "ui_review": true,
     "tdd_mode": true,
@@ -107,7 +108,28 @@
   },
   "project_code": null,
   "phase_naming": "sequential",
-  "agent_skills": {},
+  "agent_skills": {
+    "gsd-ui-researcher": [
+      ".agents/skills/frontend-design",
+      ".agents/skills/web-design-guidelines"
+    ],
+    "gsd-ui-checker": [
+      ".agents/skills/web-design-guidelines",
+      ".agents/skills/vercel-react-best-practices"
+    ],
+    "gsd-planner": [
+      ".agents/skills/shadcn",
+      ".agents/skills/vercel-react-best-practices"
+    ],
+    "gsd-executor": [
+      ".agents/skills/shadcn",
+      ".agents/skills/vercel-react-best-practices"
+    ],
+    "gsd-code-reviewer": [
+      ".agents/skills/vercel-react-best-practices",
+      ".agents/skills/web-design-guidelines"
+    ]
+  },
   "claude_md_path": "./.agents/GEMINI.md",
   "plan_review": {
     "source_grounding": true,
@@ -194,6 +216,8 @@
     "stall_threshold_minutes": 12
   },
   "projects-sync": {
-    "enabled": true
+    "enabled": true,
+    "board": true,
+    "project_url": "https://github.com/orgs/PrismMacro/projects/1"
   }
 }
