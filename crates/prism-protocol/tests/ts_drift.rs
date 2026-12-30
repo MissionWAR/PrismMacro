@@ -175,3 +175,96 @@ fn ts_bindings_are_up_to_date() {
         );
     }
 }
+
+fn export_pair_fixture() -> (TempDir, TempDir) {
+    let expected = TempDir::new().expect("create expected tempdir");
+    let actual = TempDir::new().expect("create actual tempdir");
+    export_all_ts_bindings(expected.path()).expect("export expected ts bindings");
+    sync_binding_dir(expected.path(), actual.path());
+    (expected, actual)
+}
+
+#[test]
+fn compare_tolerates_crlf_line_endings() {
+    let (expected, actual) = export_pair_fixture();
+    for entry in fs::read_dir(actual.path()).expect("read actual tempdir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("ts") {
+            let content = fs::read_to_string(&path).expect("read ts fixture");
+            let crlf_content = content.replace('\n', "\r\n");
+            fs::write(&path, crlf_content).expect("write crlf ts fixture");
+        }
+    }
+
+    assert_eq!(compare_binding_dirs(expected.path(), actual.path()), Ok(()));
+}
+
+#[test]
+fn compare_rejects_modified_content() {
+    let (expected, actual) = export_pair_fixture();
+    let snapshot_path = actual.path().join("EngineSnapshot.ts");
+    let original = fs::read_to_string(&snapshot_path).expect("read EngineSnapshot.ts");
+    let mutated = original.replace("virtualMs: number", "virtualMs: string");
+    assert_ne!(
+        original, mutated,
+        "fixture mutation must change file content"
+    );
+    fs::write(&snapshot_path, mutated).expect("write mutated EngineSnapshot.ts");
+
+    let errs = compare_binding_dirs(expected.path(), actual.path())
+        .expect_err("expected drift comparator to reject modified EngineSnapshot.ts");
+    assert!(
+        errs.iter().any(|msg| msg.contains("EngineSnapshot.ts")),
+        "expected error mentioning EngineSnapshot.ts, got: {errs:?}"
+    );
+}
+
+#[test]
+fn compare_rejects_missing_file() {
+    let (expected, actual) = export_pair_fixture();
+    fs::remove_file(actual.path().join("IpcError.ts")).expect("remove IpcError.ts");
+
+    let errs = compare_binding_dirs(expected.path(), actual.path())
+        .expect_err("expected drift comparator to reject missing IpcError.ts");
+    assert!(
+        errs.iter().any(|msg| msg.contains("IpcError.ts")),
+        "expected error mentioning IpcError.ts, got: {errs:?}"
+    );
+}
+
+#[test]
+fn compare_rejects_extra_stale_file() {
+    let (expected, actual) = export_pair_fixture();
+    fs::write(
+        actual.path().join("ObsoleteDto.ts"),
+        "export type ObsoleteDto = { id: number };\n",
+    )
+    .expect("write stray ObsoleteDto.ts");
+
+    let errs = compare_binding_dirs(expected.path(), actual.path())
+        .expect_err("expected drift comparator to reject extra ObsoleteDto.ts");
+    assert!(
+        errs.iter().any(|msg| msg.contains("ObsoleteDto.ts")),
+        "expected error mentioning ObsoleteDto.ts, got: {errs:?}"
+    );
+}
+
+#[test]
+fn compare_rejects_bigint_regression() {
+    let (expected, actual) = export_pair_fixture();
+    let expected_snapshot = expected.path().join("EngineSnapshot.ts");
+    let actual_snapshot = actual.path().join("EngineSnapshot.ts");
+    let original = fs::read_to_string(&expected_snapshot).expect("read EngineSnapshot.ts");
+    let with_bigint = original.replace("virtualMs: number", "virtualMs: bigint");
+    assert_ne!(original, with_bigint, "fixture must inject bigint");
+    fs::write(&expected_snapshot, &with_bigint).expect("write expected bigint fixture");
+    fs::write(&actual_snapshot, &with_bigint).expect("write actual bigint fixture");
+
+    let errs = compare_binding_dirs(expected.path(), actual.path())
+        .expect_err("expected drift comparator to reject bigint regression");
+    assert!(
+        errs.iter()
+            .any(|msg| msg.contains("bigint") && msg.contains("EngineSnapshot.ts")),
+        "expected bigint error for EngineSnapshot.ts, got: {errs:?}"
+    );
+}
