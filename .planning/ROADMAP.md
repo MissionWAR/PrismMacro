@@ -33,7 +33,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Running `cargo test` executes offline unit tests, state-machine transitions, and a 12-hour `VirtualClock` dry-run soak test through `SafeInputController` with zero stuck keys across normal stops, pauses, and simulated panics
   3. Running the frontend test suite renders desktop shell views and verifies typed IPC commands and event streams headlessly via `mockIPC` without launching the native backend or Roblox
   4. The `GatherStrategy` plugin trait boundary compiles cleanly with zero ML/AI runtime allocations or binaries in v1 lightweight mode
-**Plans:** 5/10 plans executed
+**Plans:** 6/10 plans executed
 
 Plans:
 **Wave 1**
@@ -48,7 +48,7 @@ Plans:
 - [x] 01-05-PLAN.md — Implement typed frontend IPC wrapper (`src/lib/ipc.ts`), Zustand snapshot & 500-entry FIFO log ring-buffer store (`macroStore.ts`) & `mockIPC` contract tests
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 01-06-PLAN.md — Implement `prism-core` atomic TOML `ConfigStore` with `%APPDATA%/PrismMacro/profiles/`, `portable.flag` override & path-traversal profile-name guard
+- [x] 01-06-PLAN.md — Implement `prism-core` atomic TOML `ConfigStore` with `%APPDATA%/PrismMacro/profiles/`, `portable.flag` override & path-traversal profile-name guard
 - [ ] 01-07-PLAN.md — Build dark-mode 7-section desktop shell (`App.tsx`, sidebar, transport controls, live snapshot, capped log stream, error/deferred states) & headless Vitest UI suite
 
 **Wave 5** *(blocked on Wave 4 completion)*
@@ -157,7 +157,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 5/10 | In Progress | - |
+| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 6/10 | In Progress | - |
 | 2. DPI-Aware Vision Pipeline, HUD Detectors & Offline Quest OCR | 0/TBD | Not started | - |
 | 3. Hive Claiming, 17-Field Navigation & Movespeed/Haste Engine | 0/TBD | Not started | - |
 | 4. Gathering Patterns, Drift Compensation & Hive Conversion Loop | 0/TBD | Not started | - |
