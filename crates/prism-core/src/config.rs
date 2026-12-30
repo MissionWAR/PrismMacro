@@ -233,7 +233,9 @@ fn non_empty_path(path: Option<&PathBuf>) -> Option<&Path> {
 
 /// Resolves the profiles directory following strict 3-tier precedence:
 /// `override_dir` -> `<exe_dir>/portable/profiles/` (if `portable.flag` file exists) -> standard OS dir.
-pub fn resolve_profiles_dir(inputs: &ProfileRootInputs) -> Result<ResolvedProfilesRoot, ConfigError> {
+pub fn resolve_profiles_dir(
+    inputs: &ProfileRootInputs,
+) -> Result<ResolvedProfilesRoot, ConfigError> {
     if let Some(override_dir) = non_empty_path(inputs.override_dir.as_ref()) {
         return Ok(ResolvedProfilesRoot {
             path: override_dir.to_path_buf(),

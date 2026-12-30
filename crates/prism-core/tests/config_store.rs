@@ -1,12 +1,13 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use prism_core::{
     APP_DATA_DIR_NAME, ConfigError, ConfigStore, MAX_PROFILE_FILE_BYTES, MAX_PROFILE_NAME_LEN,
     PORTABLE_DIR_NAME, PORTABLE_FLAG_FILENAME, PROFILES_SUBDIR_NAME, ProfileRootInputs,
     StorageMode, resolve_profiles_dir, validate_profile_name,
 };
-use prism_protocol::{AppConfig, CURRENT_CONFIG_SCHEMA_VERSION};
+use prism_protocol::{AppConfig, CURRENT_CONFIG_SCHEMA_VERSION, IpcError, IpcErrorCode};
 use tempfile::TempDir;
 
 #[test]
@@ -462,7 +463,10 @@ fn config_store_load_or_default_and_delete_profile_semantics() {
     );
 
     let bad_load = store.load_or_default("../escape");
-    assert!(matches!(bad_load, Err(ConfigError::InvalidProfileName { .. })));
+    assert!(matches!(
+        bad_load,
+        Err(ConfigError::InvalidProfileName { .. })
+    ));
 
     store
         .save_profile("alpha", &AppConfig::default())
@@ -495,8 +499,11 @@ fn config_store_rejects_corrupt_oversized_and_future_schema_profiles() {
     let store = ConfigStore::with_dir(&profiles_dir);
 
     // 1. Corrupt TOML -> ConfigError::Parse
-    fs::write(profiles_dir.join("corrupt.toml"), "baseMovespeed = [not valid")
-        .expect("write corrupt toml");
+    fs::write(
+        profiles_dir.join("corrupt.toml"),
+        "baseMovespeed = [not valid",
+    )
+    .expect("write corrupt toml");
     let parse_err = store.load_profile("corrupt");
     assert!(matches!(
         parse_err,
@@ -550,7 +557,10 @@ fn config_store_rejects_corrupt_oversized_and_future_schema_profiles() {
         .expect("empty v1 file should use AppConfig defaults");
     assert_eq!(empty_loaded.profile_name, "empty_v1");
     assert_eq!(empty_loaded.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
-    assert_eq!(empty_loaded.base_movespeed, AppConfig::default().base_movespeed);
+    assert_eq!(
+        empty_loaded.base_movespeed,
+        AppConfig::default().base_movespeed
+    );
 
     fs::write(
         profiles_dir.join("forward_v1.toml"),
@@ -562,4 +572,270 @@ fn config_store_rejects_corrupt_oversized_and_future_schema_profiles() {
         .expect("v1 file with extra unknown future key should load cleanly");
     assert_eq!(forward_loaded.profile_name, "forward_v1");
     assert_eq!(forward_loaded.base_movespeed, 32.0);
+}
+
+fn assert_ipc_error_sanitized(ipc: &IpcError, expected_code: IpcErrorCode, forbidden_path: &Path) {
+    assert_eq!(ipc.code, expected_code);
+    assert!(
+        !ipc.message.trim().is_empty(),
+        "IpcError message must be non-empty"
+    );
+
+    let forbidden_str = forbidden_path.to_string_lossy();
+    assert!(
+        !ipc.message.contains(forbidden_str.as_ref()),
+        "IpcError message leaked host path '{forbidden_str}': {}",
+        ipc.message
+    );
+    if let Some(details) = &ipc.details {
+        assert!(
+            !details.contains(forbidden_str.as_ref()),
+            "IpcError details leaked host path '{forbidden_str}': {details}"
+        );
+    }
+}
+
+#[test]
+fn config_store_ipc_error_conversion_is_sanitized_and_never_leaks_paths() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("secret_host_user_dir");
+    fs::create_dir_all(&profiles_dir).expect("create profiles_dir");
+    let store = ConfigStore::from_environment(Some(profiles_dir.clone()))
+        .expect("from_environment with override should succeed");
+    assert_eq!(store.storage_mode(), StorageMode::Override);
+
+    // Trigger real ConfigStore failures backed by sandboxed paths and verify zero path leakage.
+    let missing_ipc: IpcError = store
+        .load_profile("missing_one")
+        .expect_err("missing profile should fail")
+        .into();
+    assert_ipc_error_sanitized(&missing_ipc, IpcErrorCode::ProfileNotFound, sandbox.path());
+
+    let traversal_ipc: IpcError = store
+        .load_profile("../etc/passwd")
+        .expect_err("traversal should fail")
+        .into();
+    assert_ipc_error_sanitized(
+        &traversal_ipc,
+        IpcErrorCode::InvalidProfileName,
+        sandbox.path(),
+    );
+
+    fs::write(profiles_dir.join("broken.toml"), "invalid = [").expect("write broken toml");
+    let parse_ipc: IpcError = store
+        .load_profile("broken")
+        .expect_err("corrupt TOML should fail")
+        .into();
+    assert_ipc_error_sanitized(&parse_ipc, IpcErrorCode::ConfigParseError, sandbox.path());
+
+    fs::create_dir(profiles_dir.join("dir_target.toml")).expect("create dir target");
+    let dir_io_ipc: IpcError = store
+        .save_profile("dir_target", &AppConfig::default())
+        .expect_err("saving over a directory target should fail")
+        .into();
+    assert_ipc_error_sanitized(&dir_io_ipc, IpcErrorCode::ConfigIoError, sandbox.path());
+
+    let bad_schema_save_ipc: IpcError = store
+        .save_profile(
+            "bad_schema",
+            &AppConfig {
+                schema_version: 99,
+                ..AppConfig::default()
+            },
+        )
+        .expect_err("unsupported schema version on save should fail")
+        .into();
+    assert_ipc_error_sanitized(
+        &bad_schema_save_ipc,
+        IpcErrorCode::ConfigParseError,
+        sandbox.path(),
+    );
+
+    // Exhaustively assert every ConfigError enum variant maps to the expected sanitized IpcErrorCode.
+    let variant_cases = [
+        (
+            ConfigError::InvalidProfileName {
+                reason: "empty name",
+            },
+            IpcErrorCode::InvalidProfileName,
+        ),
+        (
+            ConfigError::NotFound {
+                profile: "ghost".to_owned(),
+            },
+            IpcErrorCode::ProfileNotFound,
+        ),
+        (
+            ConfigError::SymlinkRejected {
+                profile: "linked".to_owned(),
+            },
+            IpcErrorCode::InvalidProfileName,
+        ),
+        (
+            ConfigError::FileTooLarge {
+                profile: "huge".to_owned(),
+                bytes: MAX_PROFILE_FILE_BYTES + 1,
+                max_bytes: MAX_PROFILE_FILE_BYTES,
+            },
+            IpcErrorCode::ConfigIoError,
+        ),
+        (
+            ConfigError::UnsupportedSchemaVersion {
+                profile: "future".to_owned(),
+                found: 99,
+                max_supported: CURRENT_CONFIG_SCHEMA_VERSION,
+            },
+            IpcErrorCode::ConfigParseError,
+        ),
+        (
+            ConfigError::Parse {
+                profile: "broken".to_owned(),
+                detail: "unexpected token".to_owned(),
+            },
+            IpcErrorCode::ConfigParseError,
+        ),
+        (
+            ConfigError::Serialize {
+                profile: "broken".to_owned(),
+                detail: "unsupported value".to_owned(),
+            },
+            IpcErrorCode::ConfigParseError,
+        ),
+        (
+            ConfigError::Io {
+                action: "read profile file",
+                kind: ErrorKind::PermissionDenied,
+            },
+            IpcErrorCode::ConfigIoError,
+        ),
+        (
+            ConfigError::Persist {
+                profile: "locked".to_owned(),
+                kind: ErrorKind::PermissionDenied,
+            },
+            IpcErrorCode::ConfigIoError,
+        ),
+        (
+            ConfigError::UnresolvableConfigDir,
+            IpcErrorCode::ConfigIoError,
+        ),
+    ];
+
+    for (err, expected_code) in variant_cases {
+        let ipc: IpcError = err.into();
+        assert_ipc_error_sanitized(&ipc, expected_code, sandbox.path());
+    }
+}
+
+#[test]
+fn config_store_rejects_symlinked_profile_targets() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("profiles");
+    fs::create_dir_all(&profiles_dir).expect("create profiles_dir");
+    let external_secret = sandbox.path().join("external_secret.txt");
+    fs::write(&external_secret, "TOP_SECRET_OUTSIDE_PROFILES").expect("write external secret");
+
+    // Unconditionally verify SymlinkRejected -> IpcError mapping refuses disclosure.
+    let symlink_ipc: IpcError = ConfigError::SymlinkRejected {
+        profile: "linked".to_owned(),
+    }
+    .into();
+    assert_ipc_error_sanitized(
+        &symlink_ipc,
+        IpcErrorCode::InvalidProfileName,
+        sandbox.path(),
+    );
+
+    let link_path = profiles_dir.join("linked.toml");
+    #[cfg(unix)]
+    let symlink_created = {
+        std::os::unix::fs::symlink(&external_secret, &link_path)
+            .expect("create unix symlink for test");
+        true
+    };
+    #[cfg(windows)]
+    let symlink_created = match std::os::windows::fs::symlink_file(&external_secret, &link_path) {
+        Ok(()) => true,
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) =>
+        {
+            // Unprivileged Windows host without Developer Mode cannot create file symlinks.
+            false
+        }
+        Err(err) => panic!("unexpected error creating Windows symlink: {err}"),
+    };
+
+    if symlink_created {
+        let store = ConfigStore::with_dir(&profiles_dir);
+
+        assert!(matches!(
+            store.load_profile("linked"),
+            Err(ConfigError::SymlinkRejected { ref profile }) if profile == "linked"
+        ));
+        assert!(matches!(
+            store.save_profile("linked", &AppConfig::default()),
+            Err(ConfigError::SymlinkRejected { ref profile }) if profile == "linked"
+        ));
+        assert!(matches!(
+            store.delete_profile("linked"),
+            Err(ConfigError::SymlinkRejected { ref profile }) if profile == "linked"
+        ));
+        assert!(
+            store
+                .list_profiles()
+                .expect("list_profiles should ignore symlinks")
+                .is_empty()
+        );
+
+        let secret_after = fs::read_to_string(&external_secret).expect("read external secret");
+        assert_eq!(
+            secret_after, "TOP_SECRET_OUTSIDE_PROFILES",
+            "symlink rejection must leave external target completely untouched"
+        );
+    }
+}
+
+#[test]
+fn config_store_repeated_atomic_overwrites_leave_zero_temp_artifacts() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("profiles");
+    let store = ConfigStore::with_dir(&profiles_dir);
+
+    for step in 0..25_u32 {
+        let speed = 28.0 + (step as f32) * 0.5;
+        let slot = Some(((step % 6) + 1) as u8);
+        let cfg = AppConfig {
+            base_movespeed: speed,
+            hive_slot: slot,
+            max_log_entries: 100 + step * 10,
+            ..AppConfig::default()
+        };
+
+        store
+            .save_profile("soak_profile", &cfg)
+            .expect("rapid atomic save should succeed");
+        let reloaded = store
+            .load_profile("soak_profile")
+            .expect("reloading immediately after atomic save should succeed");
+        assert_eq!(reloaded.profile_name, "soak_profile");
+        assert_eq!(reloaded.base_movespeed, speed);
+        assert_eq!(reloaded.hive_slot, slot);
+        assert_eq!(reloaded.max_log_entries, 100 + step * 10);
+    }
+
+    let entries: Vec<String> = fs::read_dir(&profiles_dir)
+        .expect("read profiles_dir after rapid soak")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["soak_profile.toml".to_owned()],
+        "25 rapid atomic overwrites must leave zero temporary files behind"
+    );
 }
