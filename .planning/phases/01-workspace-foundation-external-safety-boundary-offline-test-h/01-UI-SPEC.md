@@ -1,10 +1,11 @@
 ---
 phase: "01"
 slug: "workspace-foundation-external-safety-boundary-offline-test-h"
-status: draft
+status: approved
 shadcn_initialized: false
 preset: "base-nova"
 created: "2026-12-30"
+reviewed_at: "2026-12-30T15:45:00Z"
 ---
 
 # Phase 01 — UI Design Contract
@@ -78,7 +79,7 @@ Exceptions: none
 
 ## Typography
 
-Two-weight system (`400` Regular, `600` Semibold) across 4 explicit sizes. Sentence case for all labels and headings (no ALL-CAPS eyebrow labels or decorative middle-dot meta strings).
+Two-weight system (`400` Regular, `600` Semibold) across 4 explicit sizes. Use Title Case for transport buttons (`Start Macro`, `Pause Macro`, `Resume Macro`, `Stop Macro`) and card titles (`Engine Snapshot`, `Live Log Stream`), and sentence case for empty-state/placeholder headings and body copy (no ALL-CAPS eyebrow labels or decorative middle-dot meta strings).
 
 | Role | Size | Weight | Line Height | Font Family | Usage |
 |------|------|--------|-------------|-------------|-------|
@@ -145,6 +146,11 @@ Supporting structural neutrals (part of the 60/30 neutral system):
 └───────────────────┴──────────────────────────────────────────────────────────┘
 ```
 
+### Visual Hierarchy (`Dashboard`)
+1. **Primary focal point:** Top transport bar `Start Macro` / `Resume Macro` CTA (sole filled warm honey-amber button) paired with the live lifecycle status badge (`Idle` / `Running` / `Paused` / `Stopping`).
+2. **Secondary focus:** `Engine Snapshot` telemetry card displaying `Display`-sized (`24px`, `tabular-nums`) lifecycle, phase, `virtual_ms`, and `tick_count` readouts.
+3. **Tertiary focus:** Recessed `Live Log Stream` panel (`#111318` well) showing newest or tail-pinned monospace events inside a bounded `ScrollArea`.
+
 ### Interaction Rules
 1. **7-Section Sidebar (`SidebarNav`):** Renders exact items `Dashboard`, `Gather`, `Quests`, `Recovery`, `Calibration`, `Logs`, `Settings` as semantic `<button>` elements inside `<nav aria-label="Primary navigation">`, marking the selected item with `aria-current="page"`.
 2. **Transport Controls (`ControlBar`):**
@@ -161,7 +167,7 @@ Supporting structural neutrals (part of the 60/30 neutral system):
 5. **Accessibility & Motion:**
    - Visible focus rings via `focus-visible:ring-2 focus-visible:ring-ring` on all interactive controls; never `outline-none` without replacement.
    - No `transition: all`; specify `transition-colors` / `transition-opacity` only, and respect `prefers-reduced-motion: reduce`.
-   - `Alert` error banners use `role="alert"` / `aria-live="polite"`; lifecycle status badge container uses `aria-live="polite"`.
+   - `Alert` error banners use `role="alert"` / `aria-live="polite"` and include a dismiss button with accessible label `aria-label="Dismiss error alert"` (or visible `Dismiss Error` text); lifecycle status badge container uses `aria-live="polite"`.
    - Base UI composition: use `render={<Element />}` (plus `nativeButton={false}` for non-button elements) — never Radix `asChild`.
 
 ---
@@ -184,20 +190,28 @@ Supporting structural neutrals (part of the 60/30 neutral system):
 
 ## UI Considerations
 
-> Shape-rooted UI state coverage lifted into plan verification. Empty-state and error-state copy live in `## Copywriting Contract` above and are referenced here without duplication.
+> Populated by the Step 9.5 UI-consideration probe (`ui-consideration-probe.cjs`, 29 applicable element×category items across `E1`–`E6`, `0 unclassified`) and lifted into plan verification. Empty-state and error-state copy live in `## Copywriting Contract` above and are referenced here without duplication.
 
-Applicable state considerations resolved: 7 covered, 1 backstop, 0 unresolved
+Applicable state considerations resolved: 8 explicit covered, 1 backstop, 0 unresolved (static-chrome dismissals documented below)
 
 | Category | Element(s) | Status | Resolution / Reason |
 |----------|------------|--------|---------------------|
-| `empty` | `LogStream` (`logs.length === 0`) | ✅ covered | Renders shadcn `Empty` using the documented Live Log Stream empty-state heading and body from Copywriting Contract (verified in `src/test/App.test.tsx`). |
-| `loading` | `ControlBar` & `StatusSummary` (pre-hydration) | ✅ covered | Disables transport buttons and renders `Connecting…` until initial `get_snapshot` IPC resolves (verified via deferred `mockIPC` promise in Vitest). |
-| `error` | `IpcError` `Alert` banner | ✅ covered | Failed `invoke()` calls surface structured `IpcError` (`code`, `message`, optional `details`) in an `aria-live="polite"` `Alert` with next-step guidance and dismiss button (verified in `src/test/ipc.test.ts` and `App.test.tsx`). |
-| `populated` | `StatusSummary`, `ControlBar`, `SidebarNav` | ✅ covered | `prism://snapshot` events update lifecycle badge, phase, `virtual_ms`, `tick_count`, and transport button enabled states; all 7 sidebar sections switch cleanly with `aria-current="page"`. |
-| `partial` | Deferred sidebar sections (`Gather`, `Quests`, `Recovery`, `Calibration`, `Settings`) | ✅ covered | Render the documented Phase 7 placeholder `Card` while keeping header transport controls operational. |
-| `overflow` | `LogStream` ring buffer (`> 500` events) | ✅ covered | Zustand store evicts oldest entries FIFO at `MAX_LOG_ENTRIES = 500` inside bounded `ScrollArea` (verified by emitting >500 `prism://log` events in Vitest). |
-| `long-text` | `LogStream` messages, `IpcError.details`, profile name | ✅ covered | Flex containers set `min-w-0` with `truncate` (profile name/badges) or `break-words` (log lines/error details) and `overflow-x-hidden` on root shell. |
-| `visual-hierarchy` | Dark-mode contrast, tabular-nums stability, 800×560 minimum layout | 🧪 backstop | Visual spot-check in `pnpm tauri dev -- --dry-run` (Windows WebView2) confirming no layout clipping at `800×560`, crisp `tabular-nums` alignment at 10 Hz, and clean dark scrollbars. |
+| `empty` | `E3` (`StatusSummary`), `E4` (`LogStream`) | ✅ covered | `LogStream` renders shadcn `Empty` using the documented Live Log Stream copy from `## Copywriting Contract` when `logs.length === 0`; `StatusSummary` renders pre-hydration `Connecting…` / zeroed defaults (`00:00.000`, `0`) before first tick (verified in `src/test/App.test.tsx`). |
+| `loading` | `E2` (`ControlBar`), `E3` (`StatusSummary`), `E4` (`LogStream`) | ✅ covered | Disables transport buttons and renders `Connecting…` until initial `get_snapshot` IPC resolves; `LogStream` keeps empty/stream container ready while awaiting `prism://log` subscription (verified via deferred `mockIPC` promise in Vitest). |
+| `error` | `E2` (`ControlBar`), `E3` (`StatusSummary`), `E4` (`LogStream`), `E5` (`IpcErrorAlert`) | ✅ covered | Failed `invoke()` calls surface structured `IpcError` (`code`, `message`, optional `details`) in `IpcErrorAlert` (`role="alert"`, `aria-live="polite"`) with documented next-step guidance and `Dismiss error alert` button (verified in `src/test/ipc.test.ts` and `App.test.tsx`). |
+| `populated` | `E3` (`StatusSummary`), `E4` (`LogStream`) | ✅ covered | `prism://snapshot` events update lifecycle badge, phase, `virtual_ms`, `tick_count`, and transport button enabled states at ≤10 Hz (`tabular-nums`); `prism://log` events render formatted monospace rows with severity badges. |
+| `partial` | `E3` (`StatusSummary`), `E4` (`LogStream`), `E5` (`IpcErrorAlert`) | ✅ covered | Optional `IpcError.details` renders only when present; deferred sections (`Gather`, `Quests`, `Recovery`, `Calibration`, `Settings`) render the documented Phase 7 placeholder `Card` while header transport controls stay live; `StatusSummary` renders all 4 fixed telemetry cells even when optional log stream is empty. |
+| `overflow` | `E1` (`SidebarNav`), `E3` (`StatusSummary`), `E4` (`LogStream`), `E5` (`IpcErrorAlert`), `E6` (`DeferredSectionCard`) | ✅ covered | Zustand store evicts oldest log entries FIFO at `MAX_LOG_ENTRIES = 500` inside bounded `ScrollArea` (verified by emitting >500 `prism://log` events in Vitest); root shell enforces `overflow-x-hidden` and bounded viewport height so sidebar, cards, and alerts never trigger horizontal overflow. |
+| `zero-one-many` | `E3` (`StatusSummary`), `E4` (`LogStream`) | ✅ covered | `LogStream` renders `Empty` at `0`, a single row with `1 / 500` counter at `1`, and a scrollable tail-pinned list with `N / 500` (capped at `500 / 500`) at many; `StatusSummary` preserves its fixed 4-column telemetry grid across `0`, `1`, and many ticks. |
+| `long-text` | `E1` (`SidebarNav`), `E2` (`ControlBar`), `E3` (`StatusSummary`), `E4` (`LogStream`), `E5` (`IpcErrorAlert`), `E6` (`DeferredSectionCard`) | ✅ covered | Flex children set `min-w-0` with `truncate` on profile name, sidebar nav labels, and badges, and `break-words` on monospace log lines, `IpcError.details`, and placeholder descriptions. |
+| `overflow` | Visual layout at minimum `800×560` window & 10 Hz `tabular-nums` alignment (`E1`–`E6`) | 🧪 backstop | Visual spot-check in `pnpm tauri dev -- --dry-run` (Windows WebView2) confirming zero clipping at `800×560`, stable `tabular-nums` width at 10 Hz, and dark-mode contrast/scrollbars. |
+| `loading`, `error` | `E1` (`SidebarNav`), `E5` (`IpcErrorAlert` self-load) | ⊘ dismissed | Dismissed with reason: Phase 1 sidebar routes are statically compiled constants (never fetched asynchronously), and `IpcErrorAlert` is the synchronous error-display sink itself rather than an async data loader. |
+
+<!-- Status vocabulary (locked by probe-core projectTruths):
+     ✅ covered   → plain truth string lifted into must_haves.truths
+     🧪 backstop  → flat scalar { statement, verification: backstop }; at verify time, no explicit
+                    evidence → insufficient_spec → human_needed (never a silent pass, #1154)
+     ⊘ dismissed  → explicitly excluded with audit reason -->
 
 ---
 
@@ -212,12 +226,12 @@ Applicable state considerations resolved: 7 covered, 1 backstop, 0 unresolved
 
 ## Checker Sign-Off
 
-- [ ] Dimension 1 Copywriting: PASS
-- [ ] Dimension 2 Visuals: PASS
-- [ ] Dimension 3 Color: PASS
-- [ ] Dimension 4 Typography: PASS
-- [ ] Dimension 5 Spacing: PASS
-- [ ] Dimension 6 Registry Safety: PASS
-- [ ] Dimension 7 Inventory Provenance: PASS
+- [x] Dimension 1 Copywriting: PASS
+- [x] Dimension 2 Visuals: PASS (FLAG resolved: Dashboard visual hierarchy, `Dismiss error alert` accessible label, and casing rule clarified)
+- [x] Dimension 3 Color: PASS
+- [x] Dimension 4 Typography: PASS
+- [x] Dimension 5 Spacing: PASS
+- [x] Dimension 6 Registry Safety: PASS
+- [x] Dimension 7 Inventory Provenance: FLAG (greenfield `Could not enumerate:` accepted; re-enumerate after Wave 1 init)
 
-**Approval:** pending
+**Approval:** approved 2026-12-30
