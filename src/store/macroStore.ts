@@ -1,6 +1,18 @@
 import { create } from "zustand";
 
-import { MAX_LOG_ENTRIES } from "@/lib/ipc";
+import {
+  MAX_LOG_ENTRIES,
+  getSnapshot,
+  normalizeIpcError,
+  onLog,
+  onSnapshot,
+  pauseMacro,
+  resumeMacro,
+  startMacro,
+  stopMacro,
+  type IpcResult,
+  type UnlistenFn,
+} from "@/lib/ipc";
 import type { EngineSnapshot } from "@/types/generated/EngineSnapshot";
 import type { IpcError } from "@/types/generated/IpcError";
 import type { LifecycleState } from "@/types/generated/LifecycleState";
@@ -46,7 +58,6 @@ export interface MacroStoreActions {
 export type MacroStore = MacroStoreState & MacroStoreActions;
 
 function createInitialState(): MacroStoreState {
-  void MAX_LOG_ENTRIES;
   return {
     snapshot: null,
     hydrated: false,
@@ -57,24 +68,164 @@ function createInitialState(): MacroStoreState {
   };
 }
 
-export const useMacroStore = create<MacroStore>()((set) => ({
-  ...createInitialState(),
-  setActiveSection: (_section) => {},
-  applySnapshot: (_snapshot) => {},
-  appendLog: (_event) => {},
-  clearLogs: () => {},
-  setError: (_error) => {},
-  clearError: () => {},
-  resetStore: () => {
-    set(createInitialState());
-  },
-  hydrate: async () => false,
-  start: async () => false,
-  pause: async () => false,
-  resume: async () => false,
-  stop: async () => false,
-  connectBackend: () => () => {},
-}));
+function appendLogEntry(logs: LogEvent[], event: LogEvent): LogEvent[] {
+  if (logs.length >= MAX_LOG_ENTRIES) {
+    return [...logs.slice(logs.length - MAX_LOG_ENTRIES + 1), event];
+  }
+  return [...logs, event];
+}
+
+export const useMacroStore = create<MacroStore>()((set, get) => {
+  let inFlightCommands = 0;
+
+  function applyHydrationResult(result: IpcResult<EngineSnapshot>): boolean {
+    if (result.ok) {
+      set({
+        snapshot: result.data,
+        hydrated: true,
+        lastError: null,
+      });
+      return true;
+    }
+    set({
+      hydrated: true,
+      lastError: result.error,
+    });
+    return false;
+  }
+
+  async function runTransportCommand(
+    dispatch: () => Promise<IpcResult<EngineSnapshot>>,
+    allowConcurrent: boolean,
+  ): Promise<boolean> {
+    if (!allowConcurrent && get().pendingCommand) {
+      return false;
+    }
+
+    inFlightCommands += 1;
+    set({ pendingCommand: true });
+
+    try {
+      const result = await dispatch();
+      if (result.ok) {
+        set({
+          snapshot: result.data,
+          hydrated: true,
+          lastError: null,
+        });
+        return true;
+      }
+      set({ lastError: result.error });
+      return false;
+    } finally {
+      inFlightCommands = Math.max(0, inFlightCommands - 1);
+      set({ pendingCommand: inFlightCommands > 0 });
+    }
+  }
+
+  return {
+    ...createInitialState(),
+
+    setActiveSection: (section) => {
+      set({ activeSection: section });
+    },
+
+    applySnapshot: (snapshot) => {
+      set({ snapshot, hydrated: true });
+    },
+
+    appendLog: (event) => {
+      set((state) => ({
+        logs: appendLogEntry(state.logs, event),
+      }));
+    },
+
+    clearLogs: () => {
+      set({ logs: [] });
+    },
+
+    setError: (error) => {
+      set({ lastError: error });
+    },
+
+    clearError: () => {
+      set({ lastError: null });
+    },
+
+    resetStore: () => {
+      inFlightCommands = 0;
+      set(createInitialState());
+    },
+
+    hydrate: async () => {
+      const result = await getSnapshot();
+      return applyHydrationResult(result);
+    },
+
+    start: () => runTransportCommand(startMacro, false),
+
+    pause: () => runTransportCommand(pauseMacro, false),
+
+    resume: () => runTransportCommand(resumeMacro, false),
+
+    // Emergency safety halt (FOUND-02 / RELY-01): never blocked by in-flight commands.
+    stop: () => runTransportCommand(stopMacro, true),
+
+    connectBackend: () => {
+      let disposed = false;
+      const unlisteners: UnlistenFn[] = [];
+
+      const attachListener = (promise: Promise<UnlistenFn>) => {
+        void promise
+          .then((unlisten) => {
+            if (disposed) {
+              unlisten();
+            } else {
+              unlisteners.push(unlisten);
+            }
+          })
+          .catch((err: unknown) => {
+            if (!disposed) {
+              set({ lastError: normalizeIpcError(err) });
+            }
+          });
+      };
+
+      attachListener(
+        onSnapshot((snapshot) => {
+          if (!disposed) {
+            get().applySnapshot(snapshot);
+          }
+        }),
+      );
+
+      attachListener(
+        onLog((event) => {
+          if (!disposed) {
+            get().appendLog(event);
+          }
+        }),
+      );
+
+      void getSnapshot().then((result) => {
+        if (!disposed) {
+          applyHydrationResult(result);
+        }
+      });
+
+      return () => {
+        if (disposed) {
+          return;
+        }
+        disposed = true;
+        while (unlisteners.length > 0) {
+          const unlisten = unlisteners.pop();
+          unlisten?.();
+        }
+      };
+    },
+  };
+});
 
 export const selectActiveSection = (state: MacroStore): NavSection =>
   state.activeSection;
