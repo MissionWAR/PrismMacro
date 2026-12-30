@@ -2,10 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use prism_core::{
-    APP_DATA_DIR_NAME, ConfigError, MAX_PROFILE_NAME_LEN, PORTABLE_DIR_NAME,
-    PORTABLE_FLAG_FILENAME, PROFILES_SUBDIR_NAME, ProfileRootInputs, StorageMode,
-    resolve_profiles_dir, validate_profile_name,
+    APP_DATA_DIR_NAME, ConfigError, ConfigStore, MAX_PROFILE_FILE_BYTES, MAX_PROFILE_NAME_LEN,
+    PORTABLE_DIR_NAME, PORTABLE_FLAG_FILENAME, PROFILES_SUBDIR_NAME, ProfileRootInputs,
+    StorageMode, resolve_profiles_dir, validate_profile_name,
 };
+use prism_protocol::{AppConfig, CURRENT_CONFIG_SCHEMA_VERSION};
 use tempfile::TempDir;
 
 #[test]
@@ -238,4 +239,327 @@ fn config_store_precedence_standard_appdata_xdg_and_home_fallbacks() {
         unresolvable_empty,
         Err(ConfigError::UnresolvableConfigDir)
     ));
+}
+
+#[test]
+fn config_store_save_and_load_round_trip_creates_dir_and_normalizes_name() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let nested_dir = sandbox.path().join("deep").join("profiles");
+    assert!(!nested_dir.exists());
+
+    let store = ConfigStore::with_dir(&nested_dir);
+    assert_eq!(store.storage_mode(), StorageMode::Override);
+    assert_eq!(store.profiles_dir(), nested_dir.as_path());
+
+    let custom = AppConfig {
+        schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+        profile_name: "stale_different_name".to_owned(),
+        base_movespeed: 34.5,
+        hive_slot: Some(4),
+        auto_pause_on_focus_loss: false,
+        max_log_entries: 250,
+        ..AppConfig::default()
+    };
+
+    let saved_path = store
+        .save_profile("blue_hive", &custom)
+        .expect("save_profile should create dir and persist pretty TOML");
+    assert_eq!(saved_path, nested_dir.join("blue_hive.toml"));
+    assert!(saved_path.is_file());
+
+    let raw_toml = fs::read_to_string(&saved_path).expect("read persisted TOML");
+    assert!(raw_toml.contains("profileName = \"blue_hive\""));
+    assert!(raw_toml.ends_with('\n'));
+
+    let loaded = store
+        .load_profile("blue_hive")
+        .expect("load_profile should return normalized config");
+    let expected = AppConfig {
+        profile_name: "blue_hive".to_owned(),
+        ..custom
+    };
+    assert_eq!(loaded, expected);
+}
+
+#[test]
+fn config_store_atomic_overwrite_replaces_existing_without_temp_files() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("profiles");
+    let store = ConfigStore::with_dir(&profiles_dir);
+
+    let first = AppConfig {
+        base_movespeed: 28.0,
+        hive_slot: Some(1),
+        ..AppConfig::default()
+    };
+    store
+        .save_profile("default", &first)
+        .expect("initial save should succeed");
+
+    let second = AppConfig {
+        base_movespeed: 37.25,
+        hive_slot: Some(6),
+        ..AppConfig::default()
+    };
+    store
+        .save_profile("default", &second)
+        .expect("atomic overwrite should replace existing profile");
+
+    let loaded = store
+        .load_profile("default")
+        .expect("reloading overwritten profile should succeed");
+    assert_eq!(loaded.base_movespeed, 37.25);
+    assert_eq!(loaded.hive_slot, Some(6));
+    assert_eq!(loaded.profile_name, "default");
+
+    let entries: Vec<String> = fs::read_dir(&profiles_dir)
+        .expect("read profiles_dir")
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["default.toml".to_owned()],
+        "atomic overwrite must leave zero leftover temp files"
+    );
+}
+
+#[test]
+fn config_store_portable_flag_routes_disk_io_away_from_appdata() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let exe_dir = sandbox.path().join("exe");
+    let appdata_dir = sandbox.path().join("appdata");
+    fs::create_dir_all(&exe_dir).expect("create exe_dir");
+    fs::create_dir_all(&appdata_dir).expect("create appdata_dir");
+
+    let flag_path = exe_dir.join(PORTABLE_FLAG_FILENAME);
+    fs::write(&flag_path, b"").expect("create portable.flag");
+
+    let inputs = ProfileRootInputs {
+        override_dir: None,
+        exe_dir: Some(exe_dir.clone()),
+        appdata_dir: Some(appdata_dir.clone()),
+        xdg_config_home: None,
+        home_dir: None,
+    };
+
+    let portable_store = ConfigStore::from_inputs(&inputs).expect("resolve portable store");
+    assert_eq!(portable_store.storage_mode(), StorageMode::Portable);
+
+    let cfg = AppConfig {
+        base_movespeed: 31.5,
+        ..AppConfig::default()
+    };
+    portable_store
+        .save_profile("usb_run", &cfg)
+        .expect("save into portable profiles dir");
+
+    assert!(
+        exe_dir
+            .join(PORTABLE_DIR_NAME)
+            .join(PROFILES_SUBDIR_NAME)
+            .join("usb_run.toml")
+            .is_file()
+    );
+    assert_eq!(
+        portable_store
+            .list_profiles()
+            .expect("list portable profiles"),
+        vec!["usb_run".to_owned()]
+    );
+    assert_eq!(
+        portable_store
+            .load_profile("usb_run")
+            .expect("load portable profile")
+            .base_movespeed,
+        31.5
+    );
+    assert!(
+        !appdata_dir
+            .join(APP_DATA_DIR_NAME)
+            .join(PROFILES_SUBDIR_NAME)
+            .exists(),
+        "portable mode must never create or mutate AppData profiles"
+    );
+
+    // Removing portable.flag switches a fresh ConfigStore to Standard AppData mode.
+    fs::remove_file(&flag_path).expect("remove portable.flag");
+    let standard_store = ConfigStore::from_inputs(&inputs).expect("resolve standard store");
+    assert_eq!(standard_store.storage_mode(), StorageMode::Standard);
+    assert_eq!(
+        standard_store.profiles_dir(),
+        appdata_dir
+            .join(APP_DATA_DIR_NAME)
+            .join(PROFILES_SUBDIR_NAME)
+            .as_path()
+    );
+    assert!(
+        standard_store
+            .list_profiles()
+            .expect("list standard profiles before creation")
+            .is_empty()
+    );
+    standard_store
+        .save_profile("desktop_run", &AppConfig::default())
+        .expect("save into standard appdata profiles dir");
+    assert!(
+        appdata_dir
+            .join(APP_DATA_DIR_NAME)
+            .join(PROFILES_SUBDIR_NAME)
+            .join("desktop_run.toml")
+            .is_file()
+    );
+}
+
+#[test]
+fn config_store_list_profiles_sorted_and_filters_non_profile_entries() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("profiles");
+    let store = ConfigStore::with_dir(&profiles_dir);
+
+    assert_eq!(
+        store
+            .list_profiles()
+            .expect("missing directory should list empty"),
+        Vec::<String>::new()
+    );
+
+    for name in ["zeta", "alpha", "mid_1"] {
+        store
+            .save_profile(name, &AppConfig::default())
+            .expect("save valid profile");
+    }
+    fs::write(profiles_dir.join("notes.txt"), b"not a profile").expect("write notes.txt");
+    fs::create_dir(profiles_dir.join("subdir.toml")).expect("create subdir.toml");
+    fs::write(profiles_dir.join("bad name.toml"), b"schemaVersion = 1")
+        .expect("write invalid-stem file");
+
+    let listed = store.list_profiles().expect("list filtered profiles");
+    assert_eq!(
+        listed,
+        vec!["alpha".to_owned(), "mid_1".to_owned(), "zeta".to_owned()]
+    );
+}
+
+#[test]
+fn config_store_load_or_default_and_delete_profile_semantics() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("profiles");
+    let store = ConfigStore::with_dir(&profiles_dir);
+
+    let fresh = store
+        .load_or_default("fresh_run")
+        .expect("load_or_default should synthesize defaults for missing profile");
+    assert_eq!(fresh.profile_name, "fresh_run");
+    assert_eq!(fresh.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert!(
+        !profiles_dir.join("fresh_run.toml").exists(),
+        "load_or_default must not write to disk"
+    );
+
+    let bad_load = store.load_or_default("../escape");
+    assert!(matches!(bad_load, Err(ConfigError::InvalidProfileName { .. })));
+
+    store
+        .save_profile("alpha", &AppConfig::default())
+        .expect("save alpha");
+    assert!(profiles_dir.join("alpha.toml").is_file());
+
+    store
+        .delete_profile("alpha")
+        .expect("delete existing alpha should succeed");
+    assert!(!profiles_dir.join("alpha.toml").exists());
+
+    let second_delete = store.delete_profile("alpha");
+    assert!(matches!(
+        second_delete,
+        Err(ConfigError::NotFound { ref profile }) if profile == "alpha"
+    ));
+
+    let bad_delete = store.delete_profile("../escape");
+    assert!(matches!(
+        bad_delete,
+        Err(ConfigError::InvalidProfileName { .. })
+    ));
+}
+
+#[test]
+fn config_store_rejects_corrupt_oversized_and_future_schema_profiles() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("profiles");
+    fs::create_dir_all(&profiles_dir).expect("create profiles_dir");
+    let store = ConfigStore::with_dir(&profiles_dir);
+
+    // 1. Corrupt TOML -> ConfigError::Parse
+    fs::write(profiles_dir.join("corrupt.toml"), "baseMovespeed = [not valid")
+        .expect("write corrupt toml");
+    let parse_err = store.load_profile("corrupt");
+    assert!(matches!(
+        parse_err,
+        Err(ConfigError::Parse { ref profile, .. }) if profile == "corrupt"
+    ));
+
+    // 2. Oversized (> 1 MiB) -> ConfigError::FileTooLarge
+    let oversized = vec![b' '; (MAX_PROFILE_FILE_BYTES as usize) + 1];
+    fs::write(profiles_dir.join("huge.toml"), &oversized).expect("write oversized file");
+    let size_err = store.load_profile("huge");
+    assert!(matches!(
+        size_err,
+        Err(ConfigError::FileTooLarge {
+            ref profile,
+            bytes,
+            max_bytes
+        }) if profile == "huge"
+            && bytes == MAX_PROFILE_FILE_BYTES + 1
+            && max_bytes == MAX_PROFILE_FILE_BYTES
+    ));
+
+    // 3. Future schemaVersion = 99 and invalid schemaVersion = 0 -> UnsupportedSchemaVersion
+    fs::write(profiles_dir.join("future.toml"), "schemaVersion = 99\n")
+        .expect("write future schema");
+    let future_err = store.load_profile("future");
+    assert!(matches!(
+        future_err,
+        Err(ConfigError::UnsupportedSchemaVersion {
+            ref profile,
+            found: 99,
+            max_supported
+        }) if profile == "future" && max_supported == CURRENT_CONFIG_SCHEMA_VERSION
+    ));
+
+    fs::write(profiles_dir.join("zero_schema.toml"), "schemaVersion = 0\n")
+        .expect("write zero schema");
+    let zero_err = store.load_profile("zero_schema");
+    assert!(matches!(
+        zero_err,
+        Err(ConfigError::UnsupportedSchemaVersion {
+            ref profile,
+            found: 0,
+            max_supported
+        }) if profile == "zero_schema" && max_supported == CURRENT_CONFIG_SCHEMA_VERSION
+    ));
+
+    // 4. Forward compatibility: empty v1 file and v1 file with extra unknown future key both succeed
+    fs::write(profiles_dir.join("empty_v1.toml"), "").expect("write empty v1 toml");
+    let empty_loaded = store
+        .load_profile("empty_v1")
+        .expect("empty v1 file should use AppConfig defaults");
+    assert_eq!(empty_loaded.profile_name, "empty_v1");
+    assert_eq!(empty_loaded.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert_eq!(empty_loaded.base_movespeed, AppConfig::default().base_movespeed);
+
+    fs::write(
+        profiles_dir.join("forward_v1.toml"),
+        "schemaVersion = 1\nbaseMovespeed = 32.0\nfutureAiToggle = true\n",
+    )
+    .expect("write forward-compat v1 toml");
+    let forward_loaded = store
+        .load_profile("forward_v1")
+        .expect("v1 file with extra unknown future key should load cleanly");
+    assert_eq!(forward_loaded.profile_name, "forward_v1");
+    assert_eq!(forward_loaded.base_movespeed, 32.0);
 }
