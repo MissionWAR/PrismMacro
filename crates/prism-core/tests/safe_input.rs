@@ -69,13 +69,17 @@ struct MockDriverHandle {
 
 impl MockDriverHandle {
     fn events(&self) -> Vec<(u64, DriverEvent)> {
-        self.state.lock().unwrap().events.clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .events
+            .clone()
     }
 
     fn event_kinds(&self) -> Vec<DriverEvent> {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .events
             .iter()
             .map(|(_, ev)| ev.clone())
@@ -83,15 +87,26 @@ impl MockDriverHandle {
     }
 
     fn held_keys_is_empty(&self) -> bool {
-        self.state.lock().unwrap().held_keys.is_empty()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held_keys
+            .is_empty()
     }
 
     fn held_buttons_is_empty(&self) -> bool {
-        self.state.lock().unwrap().held_buttons.is_empty()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held_buttons
+            .is_empty()
     }
 
     fn set_fail_next_key_up(&self, fail: bool) {
-        self.state.lock().unwrap().fail_next_key_up = fail;
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_next_key_up = fail;
     }
 }
 
@@ -113,7 +128,7 @@ impl MockInputDriver {
 impl InputDriver for MockInputDriver {
     fn key_down(&mut self, key: LogicalKey) -> Result<(), InputError> {
         let now = self.clock.now_ms();
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.events.push((now, DriverEvent::KeyDown(key)));
         guard.held_keys.insert(key_tag(key));
         Ok(())
@@ -121,7 +136,7 @@ impl InputDriver for MockInputDriver {
 
     fn key_up(&mut self, key: LogicalKey) -> Result<(), InputError> {
         let now = self.clock.now_ms();
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.events.push((now, DriverEvent::KeyUp(key)));
         if guard.fail_next_key_up {
             guard.fail_next_key_up = false;
@@ -143,7 +158,7 @@ impl InputDriver for MockInputDriver {
 
     fn mouse_down(&mut self, button: MouseButton) -> Result<(), InputError> {
         let now = self.clock.now_ms();
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.events.push((now, DriverEvent::MouseDown(button)));
         guard.held_buttons.insert(button_tag(button));
         Ok(())
@@ -151,7 +166,7 @@ impl InputDriver for MockInputDriver {
 
     fn mouse_up(&mut self, button: MouseButton) -> Result<(), InputError> {
         let now = self.clock.now_ms();
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.events.push((now, DriverEvent::MouseUp(button)));
         guard.held_buttons.remove(&button_tag(button));
         Ok(())
@@ -190,7 +205,7 @@ impl FaultClock {
     }
 
     fn schedule_fault(&self, at_ms: u64, kind: FaultKind) {
-        let mut faults = self.faults.lock().unwrap();
+        let mut faults = self.faults.lock().unwrap_or_else(|p| p.into_inner());
         faults.push_back(ScheduledFault { at_ms, kind });
         let mut sorted: Vec<_> = faults.drain(..).collect();
         sorted.sort_by_key(|f| f.at_ms);
@@ -213,7 +228,7 @@ impl Clock for FaultClock {
         let end_ms = start_ms.saturating_add(delta_ms);
 
         let triggered = {
-            let mut faults = self.faults.lock().unwrap();
+            let mut faults = self.faults.lock().unwrap_or_else(|p| p.into_inner());
             match faults.front().copied() {
                 Some(fault) if fault.at_ms >= start_ms && fault.at_ms <= end_ms => {
                     faults.pop_front()
