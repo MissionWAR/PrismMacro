@@ -173,17 +173,104 @@ impl From<ConfigError> for IpcError {
 
 /// Validates that `name` strictly matches `^[A-Za-z0-9_-]{1,64}$` and is not a Windows reserved
 /// DOS device name.
-pub fn validate_profile_name(_name: &str) -> Result<(), ConfigError> {
-    // RED stub: intentionally fails validation behavior tests before GREEN implementation.
-    Err(ConfigError::InvalidProfileName {
-        reason: "unimplemented stub",
-    })
+pub fn validate_profile_name(name: &str) -> Result<(), ConfigError> {
+    if name.is_empty() {
+        return Err(ConfigError::InvalidProfileName {
+            reason: "profile name must not be empty",
+        });
+    }
+    if name.len() > MAX_PROFILE_NAME_LEN {
+        return Err(ConfigError::InvalidProfileName {
+            reason: "profile name exceeds 64-character limit",
+        });
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ConfigError::InvalidProfileName {
+            reason: "profile name may contain only ASCII letters, digits, underscores, and hyphens",
+        });
+    }
+    if is_windows_reserved_device_name(name) {
+        return Err(ConfigError::InvalidProfileName {
+            reason: "profile name uses a reserved Windows DOS device name",
+        });
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("CON")
+        || name.eq_ignore_ascii_case("PRN")
+        || name.eq_ignore_ascii_case("AUX")
+        || name.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+
+    let bytes = name.as_bytes();
+    if bytes.len() == 4 {
+        let prefix = &name[..3];
+        let digit = bytes[3];
+        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && (b'1'..=b'9').contains(&digit)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn non_empty_path(path: Option<&PathBuf>) -> Option<&Path> {
+    path.filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::as_path)
 }
 
 /// Resolves the profiles directory following strict 3-tier precedence:
 /// `override_dir` -> `<exe_dir>/portable/profiles/` (if `portable.flag` file exists) -> standard OS dir.
-pub fn resolve_profiles_dir(_inputs: &ProfileRootInputs) -> Result<ResolvedProfilesRoot, ConfigError> {
-    // RED stub: intentionally fails precedence behavior tests before GREEN implementation.
+pub fn resolve_profiles_dir(inputs: &ProfileRootInputs) -> Result<ResolvedProfilesRoot, ConfigError> {
+    if let Some(override_dir) = non_empty_path(inputs.override_dir.as_ref()) {
+        return Ok(ResolvedProfilesRoot {
+            path: override_dir.to_path_buf(),
+            mode: StorageMode::Override,
+        });
+    }
+
+    if let Some(exe_dir) = non_empty_path(inputs.exe_dir.as_ref())
+        && exe_dir.join(PORTABLE_FLAG_FILENAME).is_file()
+    {
+        return Ok(ResolvedProfilesRoot {
+            path: exe_dir.join(PORTABLE_DIR_NAME).join(PROFILES_SUBDIR_NAME),
+            mode: StorageMode::Portable,
+        });
+    }
+
+    if let Some(appdata) = non_empty_path(inputs.appdata_dir.as_ref()) {
+        return Ok(ResolvedProfilesRoot {
+            path: appdata.join(APP_DATA_DIR_NAME).join(PROFILES_SUBDIR_NAME),
+            mode: StorageMode::Standard,
+        });
+    }
+
+    if let Some(xdg) = non_empty_path(inputs.xdg_config_home.as_ref()) {
+        return Ok(ResolvedProfilesRoot {
+            path: xdg.join(APP_DATA_DIR_NAME).join(PROFILES_SUBDIR_NAME),
+            mode: StorageMode::Standard,
+        });
+    }
+
+    if let Some(home) = non_empty_path(inputs.home_dir.as_ref()) {
+        return Ok(ResolvedProfilesRoot {
+            path: home
+                .join(".config")
+                .join(APP_DATA_DIR_NAME)
+                .join(PROFILES_SUBDIR_NAME),
+            mode: StorageMode::Standard,
+        });
+    }
+
     Err(ConfigError::UnresolvableConfigDir)
 }
 
@@ -213,8 +300,33 @@ impl ConfigStore {
     }
 
     /// Creates a [`ConfigStore`] from the host runtime environment and optional explicit override.
-    pub fn from_environment(_override_dir: Option<PathBuf>) -> Result<Self, ConfigError> {
-        Err(ConfigError::UnresolvableConfigDir)
+    pub fn from_environment(override_dir: Option<PathBuf>) -> Result<Self, ConfigError> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+
+        #[cfg(windows)]
+        let appdata_dir = std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
+        let appdata_dir = None;
+
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let home_dir = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+
+        let inputs = ProfileRootInputs {
+            override_dir,
+            exe_dir,
+            appdata_dir,
+            xdg_config_home,
+            home_dir,
+        };
+        Self::from_inputs(&inputs)
     }
 
     /// Returns the resolved profiles directory path.
