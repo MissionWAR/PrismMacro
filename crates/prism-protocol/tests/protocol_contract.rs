@@ -69,14 +69,20 @@ fn engine_snapshot_camelcase_json_wire_contract() {
 
     let json_value = serde_json::to_value(&active).expect("serialize EngineSnapshot");
     let obj = json_value.as_object().expect("EngineSnapshot JSON object");
-    assert_eq!(obj.get("lifecycle").and_then(|v| v.as_str()), Some("Running"));
+    assert_eq!(
+        obj.get("lifecycle").and_then(|v| v.as_str()),
+        Some("Running")
+    );
     assert_eq!(obj.get("phase").and_then(|v| v.as_str()), Some("Gathering"));
     assert_eq!(obj.get("runMode").and_then(|v| v.as_str()), Some("DryRun"));
     assert_eq!(obj.get("dryRun").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(obj.get("virtualMs").and_then(|v| v.as_u64()), Some(12_345));
     assert_eq!(obj.get("tickCount").and_then(|v| v.as_u64()), Some(99));
     assert_eq!(obj.get("heldKeyCount").and_then(|v| v.as_u64()), Some(2));
-    assert_eq!(obj.get("activeProfile").and_then(|v| v.as_str()), Some("pine"));
+    assert_eq!(
+        obj.get("activeProfile").and_then(|v| v.as_str()),
+        Some("pine")
+    );
     assert_eq!(
         obj.get("activeStrategyId").and_then(|v| v.as_str()),
         Some("stub-gather-v1")
@@ -154,7 +160,10 @@ fn log_event_and_log_level_wire_contract() {
     );
     let json_value = serde_json::to_value(&event).expect("serialize LogEvent");
     let obj = json_value.as_object().expect("LogEvent JSON object");
-    assert_eq!(obj.get("timestampMs").and_then(|v| v.as_u64()), Some(42_000));
+    assert_eq!(
+        obj.get("timestampMs").and_then(|v| v.as_u64()),
+        Some(42_000)
+    );
     assert_eq!(obj.get("level").and_then(|v| v.as_str()), Some("Warn"));
     assert_eq!(
         obj.get("target").and_then(|v| v.as_str()),
@@ -235,7 +244,10 @@ fn macro_command_adjacently_tagged_strict_contract() {
         Some("updateConfig")
     );
     assert!(
-        update_obj.get("payload").and_then(|v| v.as_object()).is_some(),
+        update_obj
+            .get("payload")
+            .and_then(|v| v.as_object())
+            .is_some(),
         "UpdateConfig must carry payload object"
     );
 
@@ -248,8 +260,7 @@ fn macro_command_adjacently_tagged_strict_contract() {
     ];
     for variant in all_variants {
         let encoded = serde_json::to_string(&variant).expect("encode MacroCommand");
-        let decoded: MacroCommand =
-            serde_json::from_str(&encoded).expect("decode MacroCommand");
+        let decoded: MacroCommand = serde_json::from_str(&encoded).expect("decode MacroCommand");
         assert_eq!(decoded, variant);
     }
 
