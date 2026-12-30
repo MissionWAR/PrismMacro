@@ -33,12 +33,12 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Running `cargo test` executes offline unit tests, state-machine transitions, and a 12-hour `VirtualClock` dry-run soak test through `SafeInputController` with zero stuck keys across normal stops, pauses, and simulated panics
   3. Running the frontend test suite renders desktop shell views and verifies typed IPC commands and event streams headlessly via `mockIPC` without launching the native backend or Roblox
   4. The `GatherStrategy` plugin trait boundary compiles cleanly with zero ML/AI runtime allocations or binaries in v1 lightweight mode
-**Plans:** 10 plans
+**Plans:** 1/10 plans executed
 
 Plans:
 **Wave 1**
 - [ ] 01-01-PLAN.md — Establish Hexagonal Cargo workspace spine, safety guardrail configs (`clippy.toml`, `deny.toml`), pure port/vision/plugin/Win32-stub crates & Walking Skeleton contract (`01-SKELETON.md`)
-- [ ] 01-02-PLAN.md — Initialize `pnpm`, Vite 8, React 19, Tailwind v4 dark OKLCH theme, `shadcn/ui` Base UI primitives & Vitest `jsdom`/`mockIPC` harness
+- [x] 01-02-PLAN.md — Initialize `pnpm`, Vite 8, React 19, Tailwind v4 dark OKLCH theme, `shadcn/ui` Base UI primitives & Vitest `jsdom`/`mockIPC` harness
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 01-03-PLAN.md — Implement `prism-protocol` shared IPC DTOs, `ts-rs` TypeScript export (`src/types/generated/`) & CRLF-normalized drift guard
@@ -157,7 +157,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 0/10 | Planned | - |
+| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 1/10 | In Progress | - |
 | 2. DPI-Aware Vision Pipeline, HUD Detectors & Offline Quest OCR | 0/TBD | Not started | - |
 | 3. Hive Claiming, 17-Field Navigation & Movespeed/Haste Engine | 0/TBD | Not started | - |
 | 4. Gathering Patterns, Drift Compensation & Hive Conversion Loop | 0/TBD | Not started | - |
