@@ -1,5 +1,8 @@
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
+import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -669,5 +672,226 @@ describe("macroStore Zustand state, ring buffer, and event lifecycle", () => {
 
     expect(useMacroStore.getState().snapshot).toEqual(liveSnap);
     expect(useMacroStore.getState().logs).toEqual([liveLog]);
+  });
+});
+
+function collectSourceFiles(dir: string): string[] {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectSourceFiles(fullPath));
+    } else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+describe("IPC hardening: selector isolation, payload guards, and static boundary audit", () => {
+  beforeEach(() => {
+    useMacroStore.getState().resetStore();
+  });
+
+  it("isolates atomic and derived selectors with 0 extra re-renders across 10 Hz snapshot ticks", async () => {
+    mockIPC(
+      (cmd) => {
+        if (cmd === "get_snapshot") {
+          return makeSnapshot({
+            lifecycle: "Running",
+            phase: "Gathering",
+            virtualMs: 100,
+            tickCount: 1,
+          });
+        }
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+
+    const disconnect = useMacroStore.getState().connectBackend();
+    await flushMicrotasks();
+
+    let activeSectionRenders = 0;
+    let lifecycleRenders = 0;
+    let hasLogsRenders = 0;
+    let snapshotRenders = 0;
+
+    const sectionHook = renderHook(() => {
+      activeSectionRenders += 1;
+      return useMacroStore(selectActiveSection);
+    });
+    const lifecycleHook = renderHook(() => {
+      lifecycleRenders += 1;
+      return useMacroStore(selectLifecycle);
+    });
+    const hasLogsHook = renderHook(() => {
+      hasLogsRenders += 1;
+      return useMacroStore(selectHasLogs);
+    });
+    const snapshotHook = renderHook(() => {
+      snapshotRenders += 1;
+      return useMacroStore(selectSnapshot);
+    });
+
+    expect(sectionHook.result.current).toBe("Dashboard");
+    expect(lifecycleHook.result.current).toBe("Running");
+    expect(hasLogsHook.result.current).toBe(false);
+    expect(snapshotHook.result.current?.tickCount).toBe(1);
+
+    const baselineSection = activeSectionRenders;
+    const baselineLifecycle = lifecycleRenders;
+    const baselineHasLogs = hasLogsRenders;
+    const baselineSnapshot = snapshotRenders;
+
+    // Emit ticks 2..10 at 10 Hz intervals while lifecycle stays "Running"
+    for (let tick = 2; tick <= 10; tick += 1) {
+      await act(async () => {
+        await emit(
+          EVENT_SNAPSHOT,
+          makeSnapshot({
+            lifecycle: "Running",
+            phase: "Gathering",
+            virtualMs: tick * 100,
+            tickCount: tick,
+          }),
+        );
+      });
+    }
+
+    expect(activeSectionRenders - baselineSection).toBe(0);
+    expect(lifecycleRenders - baselineLifecycle).toBe(0);
+    expect(hasLogsRenders - baselineHasLogs).toBe(0);
+    expect(snapshotRenders - baselineSnapshot).toBe(9);
+    expect(snapshotHook.result.current?.tickCount).toBe(10);
+    expect(snapshotHook.result.current?.virtualMs).toBe(1000);
+
+    sectionHook.unmount();
+    lifecycleHook.unmount();
+    hasLogsHook.unmount();
+    snapshotHook.unmount();
+    disconnect();
+  });
+
+  it("drops malformed prism://snapshot and prism://log payloads without throwing or corrupting store state", async () => {
+    const validSnap = makeSnapshot({
+      lifecycle: "Running",
+      phase: "Gathering",
+      virtualMs: 500,
+      tickCount: 5,
+    });
+    const validLog = makeLogEvent({
+      timestampMs: 500,
+      level: "Info",
+      message: "Healthy baseline log",
+    });
+
+    mockIPC(
+      (cmd) => {
+        if (cmd === "get_snapshot") {
+          return validSnap;
+        }
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+
+    const disconnect = useMacroStore.getState().connectBackend();
+    await flushMicrotasks();
+
+    await emit(EVENT_LOG, validLog);
+    expect(useMacroStore.getState().snapshot).toEqual(validSnap);
+    expect(useMacroStore.getState().logs).toEqual([validLog]);
+
+    const malformedSnapshots: unknown[] = [
+      null,
+      undefined,
+      {},
+      { lifecycle: "Running", virtualMs: "not-a-number" },
+      { ...validSnap, lifecycle: "Exploded" },
+      { ...validSnap, phase: "UnknownPhase" },
+      { ...validSnap, runMode: "Turbo" },
+      { ...validSnap, virtualMs: Number.NaN },
+      { ...validSnap, tickCount: Number.POSITIVE_INFINITY },
+      { ...validSnap, heldKeyCount: -1 },
+      { ...validSnap, dryRun: "yes" },
+    ];
+
+    const malformedLogs: unknown[] = [
+      null,
+      undefined,
+      {},
+      { timestampMs: 10, level: "INVALID_LEVEL", target: "x", message: "y" },
+      { timestampMs: Number.NaN, level: "Info", target: "x", message: "y" },
+      { timestampMs: -5, level: "Info", target: "x", message: "y" },
+      { timestampMs: 10, level: "Info", target: 123, message: "y" },
+      { timestampMs: 10, level: "Info", target: "x", message: null },
+    ];
+
+    for (const payload of malformedSnapshots) {
+      await emit(EVENT_SNAPSHOT, payload);
+    }
+    for (const payload of malformedLogs) {
+      await emit(EVENT_LOG, payload);
+    }
+
+    expect(useMacroStore.getState().snapshot).toEqual(validSnap);
+    expect(useMacroStore.getState().logs).toEqual([validLog]);
+
+    disconnect();
+  });
+
+  it("enforces static IPC boundary isolation, zero hand-duplicated DTOs, and MAX_LOG_ENTRIES = 500 on disk", () => {
+    const repoRoot = process.cwd();
+    const ipcPath = path.join(repoRoot, "src/lib/ipc.ts");
+    const storePath = path.join(repoRoot, "src/store/macroStore.ts");
+    const ipcSource = readFileSync(ipcPath, "utf8");
+    const storeSource = readFileSync(storePath, "utf8");
+
+    // (a) Zero @tauri-apps/api imports outside src/lib/ipc.ts (excluding src/test/*)
+    expect(storeSource).not.toContain("@tauri-apps/api");
+    const nonTestFiles = collectSourceFiles(path.join(repoRoot, "src")).filter(
+      (file) => {
+        const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
+        return !rel.startsWith("src/test/") && rel !== "src/lib/ipc.ts";
+      },
+    );
+    for (const file of nonTestFiles) {
+      const content = readFileSync(file, "utf8");
+      expect(
+        content,
+        `Unexpected direct @tauri-apps/api import in ${file}`,
+      ).not.toContain("@tauri-apps/api");
+    }
+
+    // (b) Broadcast-only listen/emit transport (never emitTo / emit_filter)
+    for (const source of [ipcSource, storeSource]) {
+      expect(source).not.toContain("emitTo");
+      expect(source).not.toContain("emit_filter");
+      expect(source).not.toMatch(/\bas\s+any\b|:\s*any\b/);
+    }
+
+    // (c) All wire DTOs imported from @/types/generated/* with zero hand-written duplicates
+    for (const dto of [
+      "EngineSnapshot",
+      "IpcError",
+      "IpcErrorCode",
+      "LogEvent",
+      "AppConfig",
+    ]) {
+      expect(ipcSource).toContain(`@/types/generated/${dto}`);
+      expect(ipcSource).not.toMatch(
+        new RegExp(`\\b(?:interface|type)\\s+${dto}\\b`),
+      );
+      expect(storeSource).not.toMatch(
+        new RegExp(`\\b(?:interface|type)\\s+${dto}\\b`),
+      );
+    }
+
+    // (d) Ring buffer cap locked to 500
+    expect(MAX_LOG_ENTRIES).toBe(500);
+    expect(storeSource).toContain('from "@/lib/ipc"');
+    expect(storeSource).toContain("MAX_LOG_ENTRIES");
   });
 });
