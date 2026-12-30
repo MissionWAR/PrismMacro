@@ -2,10 +2,13 @@
 //! (`Override` > `portable.flag` > `%APPDATA%/PrismMacro/profiles/`), strict profile-name
 //! validation, symlink/size guards, and sanitized `IpcError` conversion.
 
-use std::io::ErrorKind;
+use std::ffi::OsStr;
+use std::fs::{self, File, Metadata};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
-use prism_protocol::{AppConfig, IpcError, IpcErrorCode};
+use prism_protocol::{AppConfig, CURRENT_CONFIG_SCHEMA_VERSION, IpcError, IpcErrorCode};
+use tempfile::NamedTempFile;
 use thiserror::Error;
 
 /// Application data root directory name under `%APPDATA%` / `$XDG_CONFIG_HOME` (`D-01`).
@@ -342,45 +345,243 @@ impl ConfigStore {
     /// Atomically persists `config` as `<profiles_dir>/<profile_name>.toml`.
     pub fn save_profile(
         &self,
-        _profile_name: &str,
-        _config: &AppConfig,
+        profile_name: &str,
+        config: &AppConfig,
     ) -> Result<PathBuf, ConfigError> {
-        Err(ConfigError::Io {
-            action: "save_profile stub",
-            kind: ErrorKind::Unsupported,
-        })
+        let target = self.profile_path(profile_name)?;
+        validate_schema_version(profile_name, config.schema_version)?;
+
+        fs::create_dir_all(&self.profiles_dir).map_err(|err| ConfigError::Io {
+            action: "create profiles directory",
+            kind: err.kind(),
+        })?;
+
+        if let Some(meta) = reject_if_symlink(&target, profile_name)?
+            && !meta.is_file()
+        {
+            return Err(ConfigError::Io {
+                action: "inspect existing profile target",
+                kind: ErrorKind::InvalidInput,
+            });
+        }
+
+        let mut persisted = config.clone();
+        persisted.profile_name = profile_name.to_owned();
+
+        let mut rendered =
+            toml::to_string_pretty(&persisted).map_err(|err| ConfigError::Serialize {
+                profile: profile_name.to_owned(),
+                detail: err.to_string(),
+            })?;
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+
+        let mut tmp = NamedTempFile::new_in(&self.profiles_dir).map_err(|err| ConfigError::Io {
+            action: "create temporary profile file",
+            kind: err.kind(),
+        })?;
+        tmp.write_all(rendered.as_bytes())
+            .map_err(|err| ConfigError::Io {
+                action: "write temporary profile file",
+                kind: err.kind(),
+            })?;
+        tmp.flush().map_err(|err| ConfigError::Io {
+            action: "flush temporary profile file",
+            kind: err.kind(),
+        })?;
+        tmp.as_file().sync_all().map_err(|err| ConfigError::Io {
+            action: "sync temporary profile file",
+            kind: err.kind(),
+        })?;
+
+        tmp.persist(&target).map_err(|err| ConfigError::Persist {
+            profile: profile_name.to_owned(),
+            kind: err.error.kind(),
+        })?;
+
+        Ok(target)
     }
 
     /// Loads and validates `<profiles_dir>/<profile_name>.toml`.
-    pub fn load_profile(&self, _profile_name: &str) -> Result<AppConfig, ConfigError> {
-        Err(ConfigError::Io {
-            action: "load_profile stub",
-            kind: ErrorKind::Unsupported,
-        })
+    pub fn load_profile(&self, profile_name: &str) -> Result<AppConfig, ConfigError> {
+        let target = self.profile_path(profile_name)?;
+        let Some(meta) = reject_if_symlink(&target, profile_name)? else {
+            return Err(ConfigError::NotFound {
+                profile: profile_name.to_owned(),
+            });
+        };
+
+        if !meta.is_file() {
+            return Err(ConfigError::Io {
+                action: "read profile metadata",
+                kind: ErrorKind::InvalidInput,
+            });
+        }
+        if meta.len() > MAX_PROFILE_FILE_BYTES {
+            return Err(ConfigError::FileTooLarge {
+                profile: profile_name.to_owned(),
+                bytes: meta.len(),
+                max_bytes: MAX_PROFILE_FILE_BYTES,
+            });
+        }
+
+        let file = File::open(&target).map_err(|err| ConfigError::Io {
+            action: "open profile file",
+            kind: err.kind(),
+        })?;
+        let mut raw = String::new();
+        file.take(MAX_PROFILE_FILE_BYTES + 1)
+            .read_to_string(&mut raw)
+            .map_err(|err| ConfigError::Io {
+                action: "read profile file",
+                kind: err.kind(),
+            })?;
+        if raw.len() as u64 > MAX_PROFILE_FILE_BYTES {
+            return Err(ConfigError::FileTooLarge {
+                profile: profile_name.to_owned(),
+                bytes: raw.len() as u64,
+                max_bytes: MAX_PROFILE_FILE_BYTES,
+            });
+        }
+
+        let mut cfg: AppConfig = toml::from_str(&raw).map_err(|err| ConfigError::Parse {
+            profile: profile_name.to_owned(),
+            detail: err.message().to_owned(),
+        })?;
+        validate_schema_version(profile_name, cfg.schema_version)?;
+        cfg.profile_name = profile_name.to_owned();
+        Ok(cfg)
     }
 
     /// Loads `<profiles_dir>/<profile_name>.toml` or returns normalized [`AppConfig::default`]
     /// when the profile does not yet exist on disk.
-    pub fn load_or_default(&self, _profile_name: &str) -> Result<AppConfig, ConfigError> {
-        Err(ConfigError::Io {
-            action: "load_or_default stub",
-            kind: ErrorKind::Unsupported,
-        })
+    pub fn load_or_default(&self, profile_name: &str) -> Result<AppConfig, ConfigError> {
+        validate_profile_name(profile_name)?;
+        match self.load_profile(profile_name) {
+            Ok(cfg) => Ok(cfg),
+            Err(ConfigError::NotFound { .. }) => Ok(AppConfig {
+                profile_name: profile_name.to_owned(),
+                ..AppConfig::default()
+            }),
+            Err(err) => Err(err),
+        }
     }
 
     /// Lists valid persisted profile names in sorted lexicographical order.
     pub fn list_profiles(&self) -> Result<Vec<String>, ConfigError> {
-        Err(ConfigError::Io {
-            action: "list_profiles stub",
-            kind: ErrorKind::Unsupported,
-        })
+        let entries = match fs::read_dir(&self.profiles_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(ConfigError::Io {
+                    action: "list profiles directory",
+                    kind: err.kind(),
+                });
+            }
+        };
+
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| ConfigError::Io {
+                action: "read profiles directory entry",
+                kind: err.kind(),
+            })?;
+            let file_type = entry.file_type().map_err(|err| ConfigError::Io {
+                action: "inspect profile entry type",
+                kind: err.kind(),
+            })?;
+            if !file_type.is_file() {
+                continue;
+            }
+
+            let path = entry.path();
+            if path.extension().and_then(OsStr::to_str) != Some(PROFILE_EXTENSION) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+                continue;
+            };
+            if validate_profile_name(stem).is_ok() {
+                names.push(stem.to_owned());
+            }
+        }
+
+        names.sort();
+        Ok(names)
     }
 
     /// Deletes `<profiles_dir>/<profile_name>.toml` after validating name and symlink guards.
-    pub fn delete_profile(&self, _profile_name: &str) -> Result<(), ConfigError> {
-        Err(ConfigError::Io {
-            action: "delete_profile stub",
-            kind: ErrorKind::Unsupported,
+    pub fn delete_profile(&self, profile_name: &str) -> Result<(), ConfigError> {
+        let target = self.profile_path(profile_name)?;
+        let Some(meta) = reject_if_symlink(&target, profile_name)? else {
+            return Err(ConfigError::NotFound {
+                profile: profile_name.to_owned(),
+            });
+        };
+        if !meta.is_file() {
+            return Err(ConfigError::Io {
+                action: "delete profile",
+                kind: ErrorKind::InvalidInput,
+            });
+        }
+
+        fs::remove_file(&target).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                ConfigError::NotFound {
+                    profile: profile_name.to_owned(),
+                }
+            } else {
+                ConfigError::Io {
+                    action: "delete profile",
+                    kind: err.kind(),
+                }
+            }
         })
     }
+
+    fn profile_path(&self, profile_name: &str) -> Result<PathBuf, ConfigError> {
+        validate_profile_name(profile_name)?;
+        let file_name = format!("{profile_name}.{PROFILE_EXTENSION}");
+        let path = self.profiles_dir.join(&file_name);
+
+        if path.parent() != Some(self.profiles_dir.as_path())
+            || path.file_name().and_then(OsStr::to_str) != Some(file_name.as_str())
+        {
+            return Err(ConfigError::InvalidProfileName {
+                reason: "resolved profile path escaped profiles directory",
+            });
+        }
+
+        Ok(path)
+    }
+}
+
+fn reject_if_symlink(path: &Path, profile_name: &str) -> Result<Option<Metadata>, ConfigError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigError::SymlinkRejected {
+                    profile: profile_name.to_owned(),
+                });
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ConfigError::Io {
+            action: "inspect profile metadata",
+            kind: err.kind(),
+        }),
+    }
+}
+
+fn validate_schema_version(profile: &str, version: u32) -> Result<(), ConfigError> {
+    if version == 0 || version > CURRENT_CONFIG_SCHEMA_VERSION {
+        return Err(ConfigError::UnsupportedSchemaVersion {
+            profile: profile.to_owned(),
+            found: version,
+            max_supported: CURRENT_CONFIG_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
 }
