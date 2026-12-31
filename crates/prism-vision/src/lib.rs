@@ -4,6 +4,7 @@ pub mod color;
 pub mod debounce;
 pub mod detectors;
 pub mod ocr;
+pub mod perturb;
 pub mod profile;
 pub mod quest_log;
 pub mod viewport;
