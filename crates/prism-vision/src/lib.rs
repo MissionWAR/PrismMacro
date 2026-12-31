@@ -7,7 +7,10 @@ pub mod profile;
 pub mod viewport;
 
 pub use color::Hsv;
-pub use detectors::AnchorDetectionResult;
+pub use detectors::{
+    AnchorDetectionResult, DefaultVisionPipeline, HiveBalloonDetection, HivePromptDetection,
+    PollenDetectionResult,
+};
 pub use ocr::{
     NormalizedObjective, OcrModelPaths, OcrsRecognizer, PreprocessConfig, ProgressCounts,
     QuestBearId, QuestDictionary, RecognizedLine, StubTextRecognizer, TextRecognizer, V1Bear,
