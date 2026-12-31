@@ -160,6 +160,27 @@ impl<I: InputDriver, C: Clock> SafeInputController<I, C> {
         self.finish_interruptible_step(wait, release_res)
     }
 
+    /// Moves the pointer to a normalized client coordinate (`0.0..=1.0`), checking `signal`
+    /// first and releasing all held inputs in LIFO order when interrupted (`D-13`, `T-02-11`).
+    pub fn move_mouse_normalized(
+        &mut self,
+        _x_norm: f32,
+        _y_norm: f32,
+        _signal: &RunSignal,
+    ) -> Result<StepOutcome, InputError> {
+        todo!("Task 2 GREEN: implement move_mouse_normalized")
+    }
+
+    /// Scrolls the mouse wheel by `delta_notches`, checking `signal` first and releasing all
+    /// held inputs in LIFO order when interrupted (`D-13`, `T-02-11`).
+    pub fn scroll_mouse(
+        &mut self,
+        _delta_notches: i32,
+        _signal: &RunSignal,
+    ) -> Result<StepOutcome, InputError> {
+        todo!("Task 2 GREEN: implement scroll_mouse")
+    }
+
     /// Taps `key` for [`DEFAULT_TAP_DURATION`] (`40ms`) with full interruption protection.
     pub fn tap_key(
         &mut self,

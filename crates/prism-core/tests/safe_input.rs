@@ -16,15 +16,20 @@ enum DriverEvent {
     KeyUp(LogicalKey),
     MouseDown(MouseButton),
     MouseUp(MouseButton),
+    MouseMoveNormalized { x_milli: i32, y_milli: i32 },
+    MouseScroll(i32),
 }
 
 #[derive(Debug, Default)]
 struct MockDriverState {
     events: Vec<(u64, DriverEvent)>,
+    raw_mouse_moves: Vec<(f32, f32)>,
     held_keys: BTreeSet<u8>,
     held_buttons: BTreeSet<u8>,
     fail_next_key_up: bool,
     fail_next_mouse_up: bool,
+    fail_next_mouse_move: bool,
+    fail_next_mouse_scroll: bool,
 }
 
 fn key_tag(key: LogicalKey) -> u8 {
@@ -116,6 +121,28 @@ impl MockDriverHandle {
             .unwrap_or_else(|p| p.into_inner())
             .fail_next_mouse_up = fail;
     }
+
+    fn set_fail_next_mouse_move(&self, fail: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_next_mouse_move = fail;
+    }
+
+    fn set_fail_next_mouse_scroll(&self, fail: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_next_mouse_scroll = fail;
+    }
+
+    fn raw_mouse_moves(&self) -> Vec<(f32, f32)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .raw_mouse_moves
+            .clone()
+    }
 }
 
 struct MockInputDriver {
@@ -156,7 +183,23 @@ impl InputDriver for MockInputDriver {
         Ok(())
     }
 
-    fn mouse_move_normalized(&mut self, _x_norm: f32, _y_norm: f32) -> Result<(), InputError> {
+    fn mouse_move_normalized(&mut self, x_norm: f32, y_norm: f32) -> Result<(), InputError> {
+        let now = self.clock.now_ms();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.events.push((
+            now,
+            DriverEvent::MouseMoveNormalized {
+                x_milli: (x_norm * 1000.0).round() as i32,
+                y_milli: (y_norm * 1000.0).round() as i32,
+            },
+        ));
+        guard.raw_mouse_moves.push((x_norm, y_norm));
+        if guard.fail_next_mouse_move {
+            guard.fail_next_mouse_move = false;
+            return Err(InputError::SynthesisFailed(
+                "injected transient mouse_move error".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -184,7 +227,16 @@ impl InputDriver for MockInputDriver {
         Ok(())
     }
 
-    fn mouse_scroll(&mut self, _delta_notches: i32) -> Result<(), InputError> {
+    fn mouse_scroll(&mut self, delta_notches: i32) -> Result<(), InputError> {
+        let now = self.clock.now_ms();
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .events
+            .push((now, DriverEvent::MouseScroll(delta_notches)));
+        if guard.fail_next_mouse_scroll {
+            guard.fail_next_mouse_scroll = false;
+            return Err(InputError::DeviceBusy);
+        }
         Ok(())
     }
 }
@@ -583,4 +635,243 @@ fn safe_input_retains_ledger_entry_on_transient_release_error_so_cleanup_retries
     drop(controller);
     assert!(handle.held_keys_is_empty());
     assert!(handle.held_buttons_is_empty());
+}
+
+#[test]
+fn safe_input_move_mouse_normalized_completes_for_valid_bounds_and_corners() {
+    let clock = FaultClock::new();
+    let (driver, handle) = MockInputDriver::new(Arc::clone(&clock));
+    let mut controller = SafeInputController::new(driver, Arc::clone(&clock));
+    let signal = RunSignal::new();
+
+    for (x, y) in [(0.0_f32, 0.0_f32), (0.5, 0.5), (1.0, 1.0), (-0.0, 1.0)] {
+        let outcome = controller
+            .move_mouse_normalized(x, y, &signal)
+            .expect("valid normalized coordinates should succeed");
+        assert_eq!(outcome, StepOutcome::Completed);
+    }
+
+    assert_eq!(
+        handle.events(),
+        vec![
+            (
+                0,
+                DriverEvent::MouseMoveNormalized {
+                    x_milli: 0,
+                    y_milli: 0,
+                }
+            ),
+            (
+                0,
+                DriverEvent::MouseMoveNormalized {
+                    x_milli: 500,
+                    y_milli: 500,
+                }
+            ),
+            (
+                0,
+                DriverEvent::MouseMoveNormalized {
+                    x_milli: 1000,
+                    y_milli: 1000,
+                }
+            ),
+            (
+                0,
+                DriverEvent::MouseMoveNormalized {
+                    x_milli: 0,
+                    y_milli: 1000,
+                }
+            ),
+        ]
+    );
+
+    let raw_moves = handle.raw_mouse_moves();
+    assert_eq!(raw_moves.len(), 4);
+    assert_eq!(
+        raw_moves[3].0.to_bits(),
+        0.0_f32.to_bits(),
+        "-0.0 must be canonicalized to +0.0 before calling InputDriver"
+    );
+    assert_eq!(raw_moves[3].1, 1.0_f32);
+}
+
+#[test]
+fn safe_input_move_mouse_normalized_rejects_non_finite_and_out_of_range_without_driver_call() {
+    let clock = FaultClock::new();
+    let (driver, handle) = MockInputDriver::new(Arc::clone(&clock));
+    let mut controller = SafeInputController::new(driver, Arc::clone(&clock));
+    let signal = RunSignal::new();
+
+    let invalid_coords = [
+        (f32::NAN, 0.5),
+        (0.5, f32::NAN),
+        (f32::INFINITY, 0.5),
+        (0.5, f32::INFINITY),
+        (f32::NEG_INFINITY, 0.5),
+        (0.5, f32::NEG_INFINITY),
+        (-0.01, 0.5),
+        (0.5, -0.01),
+        (1.01, 0.5),
+        (0.5, 1.01),
+    ];
+
+    for (x, y) in invalid_coords {
+        let err = controller
+            .move_mouse_normalized(x, y, &signal)
+            .expect_err(&format!(
+                "invalid normalized coordinate ({x:?}, {y:?}) must be rejected"
+            ));
+        assert!(
+            matches!(err, InputError::InvalidCoordinate(_)),
+            "expected InputError::InvalidCoordinate for ({x:?}, {y:?}), got {err:?}"
+        );
+    }
+
+    assert!(
+        handle.events().is_empty(),
+        "rejected coordinates must never emit driver calls"
+    );
+}
+
+#[test]
+fn safe_input_move_mouse_normalized_pre_interrupted_releases_held_lifo_without_move() {
+    let cases = [
+        SignalState::Paused,
+        SignalState::Stopped,
+        SignalState::FocusLost,
+    ];
+
+    for expected_state in cases {
+        let clock = FaultClock::new();
+        let (driver, handle) = MockInputDriver::new(Arc::clone(&clock));
+        let mut controller = SafeInputController::new(driver, Arc::clone(&clock));
+        let signal = RunSignal::new();
+
+        controller.key_down_tracked(LogicalKey::W).unwrap();
+        controller.key_down_tracked(LogicalKey::D).unwrap();
+        controller.mouse_down_tracked(MouseButton::Left).unwrap();
+
+        match expected_state {
+            SignalState::Paused => signal.request_pause(),
+            SignalState::Stopped => signal.request_stop(),
+            SignalState::FocusLost => signal.notify_focus_lost(),
+            SignalState::Running => unreachable!(),
+        }
+
+        let outcome = controller
+            .move_mouse_normalized(0.5, 0.5, &signal)
+            .expect("pre-interrupted move_mouse_normalized should return Interrupted");
+        assert_eq!(outcome, StepOutcome::Interrupted(expected_state));
+        assert_eq!(controller.held_count(), 0);
+        assert!(handle.held_keys_is_empty());
+        assert!(handle.held_buttons_is_empty());
+        assert_eq!(
+            handle.event_kinds(),
+            vec![
+                DriverEvent::KeyDown(LogicalKey::W),
+                DriverEvent::KeyDown(LogicalKey::D),
+                DriverEvent::MouseDown(MouseButton::Left),
+                DriverEvent::KeyUp(LogicalKey::D),
+                DriverEvent::KeyUp(LogicalKey::W),
+                DriverEvent::MouseUp(MouseButton::Left),
+            ]
+        );
+    }
+}
+
+#[test]
+fn safe_input_scroll_mouse_forwards_signed_notches_and_skips_zero_delta() {
+    let clock = FaultClock::new();
+    let (driver, handle) = MockInputDriver::new(Arc::clone(&clock));
+    let mut controller = SafeInputController::new(driver, Arc::clone(&clock));
+    let signal = RunSignal::new();
+
+    assert_eq!(
+        controller.scroll_mouse(-3, &signal).unwrap(),
+        StepOutcome::Completed
+    );
+    assert_eq!(
+        controller.scroll_mouse(0, &signal).unwrap(),
+        StepOutcome::Completed
+    );
+    assert_eq!(
+        controller.scroll_mouse(5, &signal).unwrap(),
+        StepOutcome::Completed
+    );
+
+    assert_eq!(
+        handle.events(),
+        vec![
+            (0, DriverEvent::MouseScroll(-3)),
+            (0, DriverEvent::MouseScroll(5)),
+        ]
+    );
+}
+
+#[test]
+fn safe_input_scroll_mouse_pre_interrupted_releases_held_lifo_without_scroll() {
+    let cases = [
+        SignalState::Paused,
+        SignalState::Stopped,
+        SignalState::FocusLost,
+    ];
+
+    for expected_state in cases {
+        for delta in [-3, 0] {
+            let clock = FaultClock::new();
+            let (driver, handle) = MockInputDriver::new(Arc::clone(&clock));
+            let mut controller = SafeInputController::new(driver, Arc::clone(&clock));
+            let signal = RunSignal::new();
+
+            controller.key_down_tracked(LogicalKey::W).unwrap();
+            controller.key_down_tracked(LogicalKey::D).unwrap();
+            controller.mouse_down_tracked(MouseButton::Left).unwrap();
+
+            match expected_state {
+                SignalState::Paused => signal.request_pause(),
+                SignalState::Stopped => signal.request_stop(),
+                SignalState::FocusLost => signal.notify_focus_lost(),
+                SignalState::Running => unreachable!(),
+            }
+
+            let outcome = controller
+                .scroll_mouse(delta, &signal)
+                .expect("pre-interrupted scroll_mouse should return Interrupted");
+            assert_eq!(outcome, StepOutcome::Interrupted(expected_state));
+            assert_eq!(controller.held_count(), 0);
+            assert!(handle.held_keys_is_empty());
+            assert!(handle.held_buttons_is_empty());
+            assert_eq!(
+                handle.event_kinds(),
+                vec![
+                    DriverEvent::KeyDown(LogicalKey::W),
+                    DriverEvent::KeyDown(LogicalKey::D),
+                    DriverEvent::MouseDown(MouseButton::Left),
+                    DriverEvent::KeyUp(LogicalKey::D),
+                    DriverEvent::KeyUp(LogicalKey::W),
+                    DriverEvent::MouseUp(MouseButton::Left),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn safe_input_mouse_move_and_scroll_propagate_driver_errors() {
+    let clock = FaultClock::new();
+    let (driver, handle) = MockInputDriver::new(Arc::clone(&clock));
+    let mut controller = SafeInputController::new(driver, Arc::clone(&clock));
+    let signal = RunSignal::new();
+
+    handle.set_fail_next_mouse_move(true);
+    let move_err = controller
+        .move_mouse_normalized(0.25, 0.75, &signal)
+        .expect_err("driver mouse_move_normalized error must propagate");
+    assert!(matches!(move_err, InputError::SynthesisFailed(_)));
+
+    handle.set_fail_next_mouse_scroll(true);
+    let scroll_err = controller
+        .scroll_mouse(-4, &signal)
+        .expect_err("driver mouse_scroll error must propagate");
+    assert_eq!(scroll_err, InputError::DeviceBusy);
 }
