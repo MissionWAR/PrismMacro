@@ -351,7 +351,7 @@ impl ConfigStore {
         config: &AppConfig,
     ) -> Result<PathBuf, ConfigError> {
         let target = self.profile_path(profile_name)?;
-        validate_schema_version(profile_name, config.schema_version)?;
+        validate_app_config(profile_name, config)?;
 
         fs::create_dir_all(&self.profiles_dir).map_err(|err| ConfigError::Io {
             action: "create profiles directory",
@@ -451,7 +451,7 @@ impl ConfigStore {
             profile: profile_name.to_owned(),
             detail: err.message().to_owned(),
         })?;
-        validate_schema_version(profile_name, cfg.schema_version)?;
+        validate_app_config(profile_name, &cfg)?;
         cfg.profile_name = profile_name.to_owned();
         Ok(cfg)
     }
@@ -583,6 +583,23 @@ fn validate_schema_version(profile: &str, version: u32) -> Result<(), ConfigErro
             profile: profile.to_owned(),
             found: version,
             max_supported: CURRENT_CONFIG_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn validate_app_config(profile: &str, cfg: &AppConfig) -> Result<(), ConfigError> {
+    validate_schema_version(profile, cfg.schema_version)?;
+    if !cfg.base_movespeed.is_finite() || cfg.base_movespeed <= 0.0 {
+        return Err(ConfigError::Parse {
+            profile: profile.to_owned(),
+            detail: "base_movespeed must be a finite positive number".to_owned(),
+        });
+    }
+    if cfg.max_log_entries == 0 {
+        return Err(ConfigError::Parse {
+            profile: profile.to_owned(),
+            detail: "max_log_entries must be greater than zero".to_owned(),
         });
     }
     Ok(())

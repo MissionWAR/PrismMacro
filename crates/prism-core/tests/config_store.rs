@@ -839,3 +839,62 @@ fn config_store_repeated_atomic_overwrites_leave_zero_temp_artifacts() {
         "25 rapid atomic overwrites must leave zero temporary files behind"
     );
 }
+
+#[test]
+fn config_store_rejects_non_finite_non_positive_movespeed_and_zero_log_cap() {
+    let sandbox = TempDir::new().expect("create tempdir");
+    let profiles_dir = sandbox.path().join("profiles");
+    let store = ConfigStore::with_dir(&profiles_dir);
+
+    for bad_speed in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -5.0] {
+        let cfg = AppConfig {
+            base_movespeed: bad_speed,
+            ..AppConfig::default()
+        };
+        let err = store
+            .save_profile("bad_speed", &cfg)
+            .expect_err("invalid base_movespeed must be rejected on save");
+        assert!(
+            matches!(err, ConfigError::Parse { ref profile, .. } if profile == "bad_speed"),
+            "expected ConfigError::Parse for speed {bad_speed:?}, got {err:?}"
+        );
+    }
+
+    let zero_log_cfg = AppConfig {
+        max_log_entries: 0,
+        ..AppConfig::default()
+    };
+    let err = store
+        .save_profile("zero_logs", &zero_log_cfg)
+        .expect_err("max_log_entries == 0 must be rejected on save");
+    assert!(
+        matches!(err, ConfigError::Parse { ref profile, .. } if profile == "zero_logs"),
+        "expected ConfigError::Parse for max_log_entries == 0, got {err:?}"
+    );
+    assert!(
+        !profiles_dir.exists(),
+        "rejected saves must not create invalid profile files on disk"
+    );
+
+    fs::create_dir_all(&profiles_dir).expect("create profiles_dir");
+    let bad_toml_cases = [
+        ("nan_toml", "schemaVersion = 1\nbaseMovespeed = nan\n"),
+        ("inf_toml", "schemaVersion = 1\nbaseMovespeed = inf\n"),
+        ("neginf_toml", "schemaVersion = 1\nbaseMovespeed = -inf\n"),
+        ("zero_speed", "schemaVersion = 1\nbaseMovespeed = 0.0\n"),
+        ("neg_speed", "schemaVersion = 1\nbaseMovespeed = -12.5\n"),
+        ("zero_logs", "schemaVersion = 1\nmaxLogEntries = 0\n"),
+    ];
+
+    for (name, content) in bad_toml_cases {
+        fs::write(profiles_dir.join(format!("{name}.toml")), content)
+            .expect("write hand-edited bad TOML");
+        let err = store
+            .load_profile(name)
+            .expect_err("invalid numeric TOML must be rejected on load");
+        assert!(
+            matches!(err, ConfigError::Parse { ref profile, .. } if profile == name),
+            "expected ConfigError::Parse for {name}, got {err:?}"
+        );
+    }
+}
