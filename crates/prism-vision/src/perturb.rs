@@ -5,10 +5,14 @@
 //! for offline regression testing against versioned screenshot fixtures.
 
 use prism_ports::FrameBuffer;
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::profile::VisionProfile;
-use crate::VisionError;
+use crate::color::bgr_to_luma;
+use crate::profile::{RoiId, VisionProfile};
+use crate::viewport::ViewportMapper;
+use crate::{PixelRect, VisionError};
 
 /// Default deterministic seed (`"PRISM_P2"` in ASCII) for vision perturbation suites (`D-03`).
 pub const DEFAULT_PERTURB_SEED: u64 = 0x5052_4953_4D5F_5032;
@@ -185,59 +189,394 @@ pub struct PerturbationSpec {
     pub occlusions: Vec<OcclusionKind>,
 }
 
+fn clamp_u8(value: f32) -> u8 {
+    value.round().clamp(0.0, 255.0) as u8
+}
+
 /// Applies brightness and contrast shifts to a BGRA8 frame buffer while preserving alpha.
 pub fn apply_brightness_contrast(
     frame: &FrameBuffer,
-    _params: BrightnessContrastParams,
+    params: BrightnessContrastParams,
 ) -> Result<FrameBuffer, VisionError> {
     crate::validate_frame_buffer(frame)?;
-    Ok(frame.clone())
+    let params = params.sanitized();
+
+    let mut out = frame.clone();
+    for px in out.bgra_pixels.as_chunks_mut::<4>().0 {
+        let b = ((f32::from(px[0]) - 128.0) * params.contrast_factor
+            + 128.0
+            + params.brightness_delta)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let g = ((f32::from(px[1]) - 128.0) * params.contrast_factor
+            + 128.0
+            + params.brightness_delta)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let r = ((f32::from(px[2]) - 128.0) * params.contrast_factor
+            + 128.0
+            + params.brightness_delta)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+    }
+
+    Ok(out)
 }
 
 /// Applies a BSS night-lighting color tint to a BGRA8 frame buffer while preserving alpha.
 pub fn apply_night_tint(
     frame: &FrameBuffer,
-    _params: NightTintParams,
+    params: NightTintParams,
 ) -> Result<FrameBuffer, VisionError> {
     crate::validate_frame_buffer(frame)?;
-    Ok(frame.clone())
+    let params = params.sanitized();
+
+    let r_mult = params.luminance_scale * params.red_scale;
+    let g_mult = params.luminance_scale * params.green_scale;
+    let b_mult = params.luminance_scale;
+
+    let mut out = frame.clone();
+    for px in out.bgra_pixels.as_chunks_mut::<4>().0 {
+        let b = clamp_u8(f32::from(px[0]) * b_mult + params.blue_boost);
+        let g = clamp_u8(f32::from(px[1]) * g_mult);
+        let r = clamp_u8(f32::from(px[2]) * r_mult);
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+    }
+
+    Ok(out)
 }
 
 /// Applies edge-clamped positional pixel jitter `(dx, dy)` to a BGRA8 frame buffer.
 pub fn apply_positional_jitter(
     frame: &FrameBuffer,
-    _params: JitterParams,
+    params: JitterParams,
 ) -> Result<FrameBuffer, VisionError> {
     crate::validate_frame_buffer(frame)?;
-    Ok(frame.clone())
+
+    let width = frame.width as usize;
+    let height = frame.height as usize;
+    let max_x = (frame.width - 1) as i64;
+    let max_y = (frame.height - 1) as i64;
+    let dx = i64::from(params.dx);
+    let dy = i64::from(params.dy);
+
+    let mut out_pixels = vec![0u8; frame.bgra_pixels.len()];
+    let row_bytes = width * 4;
+
+    for y in 0..height {
+        let src_y = (y as i64 - dy).clamp(0, max_y) as usize;
+        let src_row_start = src_y * row_bytes;
+        let dst_row_start = y * row_bytes;
+        for x in 0..width {
+            let src_x = (x as i64 - dx).clamp(0, max_x) as usize;
+            let src_idx = src_row_start + src_x * 4;
+            let dst_idx = dst_row_start + x * 4;
+            out_pixels[dst_idx..dst_idx + 4]
+                .copy_from_slice(&frame.bgra_pixels[src_idx..src_idx + 4]);
+        }
+    }
+
+    Ok(FrameBuffer {
+        width: frame.width,
+        height: frame.height,
+        dpi_scale: frame.dpi_scale,
+        captured_at_ms: frame.captured_at_ms,
+        bgra_pixels: out_pixels,
+    })
+}
+
+fn resolve_occlusion_roi(
+    frame: &FrameBuffer,
+    profile: &VisionProfile,
+    kind: OcclusionKind,
+) -> PixelRect {
+    let mapper = ViewportMapper::new(profile);
+    match kind {
+        OcclusionKind::Chat => mapper.resolve_proportional_roi(
+            frame.width,
+            frame.height,
+            frame.dpi_scale,
+            RoiId::ChatOverlay,
+        ),
+        OcclusionKind::Leaderboard => mapper.resolve_proportional_roi(
+            frame.width,
+            frame.height,
+            frame.dpi_scale,
+            RoiId::LeaderboardOverlay,
+        ),
+        OcclusionKind::TopBanner => {
+            let topbar = mapper.resolve_proportional_roi(
+                frame.width,
+                frame.height,
+                frame.dpi_scale,
+                RoiId::Topbar,
+            );
+            let x = (frame.width as f32 * 0.24).round() as u32;
+            let width = (frame.width as f32 * 0.52).round() as u32;
+            let y = topbar.bottom();
+            let height = (28.0 * ViewportMapper::effective_dpi_scale(frame.dpi_scale))
+                .round()
+                .max(1.0) as u32;
+            PixelRect {
+                x,
+                y,
+                width,
+                height,
+            }
+            .clamp_to(frame.width, frame.height)
+        }
+    }
 }
 
 /// Renders a translucent Roblox/BSS HUD occlusion overlay strictly inside its DPI-aware ROI.
 pub fn apply_hud_occlusion(
     frame: &FrameBuffer,
-    _profile: &VisionProfile,
-    _kind: OcclusionKind,
+    profile: &VisionProfile,
+    kind: OcclusionKind,
 ) -> Result<FrameBuffer, VisionError> {
     crate::validate_frame_buffer(frame)?;
-    Ok(frame.clone())
+
+    let roi = resolve_occlusion_roi(frame, profile, kind).clamp_to(frame.width, frame.height);
+    let mut out = frame.clone();
+    if roi.is_empty() {
+        return Ok(out);
+    }
+
+    let overlay_bgr: [f32; 3] = match kind {
+        OcclusionKind::Chat | OcclusionKind::Leaderboard => [34.0, 29.0, 26.0],
+        OcclusionKind::TopBanner => [46.0, 36.0, 28.0],
+    };
+    const OVERLAY_ALPHA: f32 = 0.80;
+    const BACKDROP_WEIGHT: f32 = 1.0 - OVERLAY_ALPHA;
+
+    let stride = (frame.width as usize) * 4;
+    for y in roi.y..roi.bottom() {
+        let row_base = (y as usize) * stride;
+        for x in roi.x..roi.right() {
+            let idx = row_base + (x as usize) * 4;
+            let src_b = out.bgra_pixels[idx];
+            let src_g = out.bgra_pixels[idx + 1];
+            let src_r = out.bgra_pixels[idx + 2];
+            // Frosted charcoal blend against source luminance keeps translucent backdrop variation
+            // while maintaining Roblox's low-saturation dark panel appearance over any field color.
+            let src_luma = f32::from(bgr_to_luma(src_b, src_g, src_r));
+            out.bgra_pixels[idx] =
+                clamp_u8(overlay_bgr[0] * OVERLAY_ALPHA + src_luma * BACKDROP_WEIGHT);
+            out.bgra_pixels[idx + 1] =
+                clamp_u8(overlay_bgr[1] * OVERLAY_ALPHA + src_luma * BACKDROP_WEIGHT);
+            out.bgra_pixels[idx + 2] =
+                clamp_u8(overlay_bgr[2] * OVERLAY_ALPHA + src_luma * BACKDROP_WEIGHT);
+        }
+    }
+
+    // Paint subtle light-gray horizontal text-line accents strictly inside the inner band so
+    // `detect_hud_anchors_and_hygiene` recognizes `chat_open` / `leaderboard_open` cleanly while
+    // keeping top/side margins dark and every pixel outside `roi` byte-identical.
+    let pad_x = (roi.width / 8).max(6);
+    let pad_y = match kind {
+        OcclusionKind::TopBanner => (roi.height / 4).max(2),
+        OcclusionKind::Chat | OcclusionKind::Leaderboard => (roi.height / 8).max(6),
+    };
+    if roi.width > pad_x.saturating_mul(2) && roi.height > pad_y.saturating_mul(2) {
+        let text_x_start = roi.x + pad_x;
+        let text_x_end = roi.right() - pad_x;
+        let text_y_start = roi.y + pad_y;
+        let text_y_end = roi.bottom() - pad_y;
+        let line_height = match kind {
+            OcclusionKind::TopBanner => (text_y_end.saturating_sub(text_y_start)).clamp(2, 6),
+            OcclusionKind::Chat | OcclusionKind::Leaderboard => 5,
+        };
+        let line_pitch = match kind {
+            OcclusionKind::TopBanner => text_y_end.saturating_sub(text_y_start).max(1),
+            OcclusionKind::Chat | OcclusionKind::Leaderboard => 18,
+        };
+        let text_bgr: [f32; 3] = [208.0, 206.0, 204.0];
+        const TEXT_ALPHA: f32 = 0.85;
+        const TEXT_BG: f32 = 1.0 - TEXT_ALPHA;
+
+        let mut line_y = text_y_start;
+        while line_y < text_y_end {
+            let band_end = line_y.saturating_add(line_height).min(text_y_end);
+            for y in line_y..band_end {
+                let row_base = (y as usize) * stride;
+                for x in text_x_start..text_x_end {
+                    let idx = row_base + (x as usize) * 4;
+                    out.bgra_pixels[idx] = clamp_u8(
+                        text_bgr[0] * TEXT_ALPHA + f32::from(out.bgra_pixels[idx]) * TEXT_BG,
+                    );
+                    out.bgra_pixels[idx + 1] = clamp_u8(
+                        text_bgr[1] * TEXT_ALPHA + f32::from(out.bgra_pixels[idx + 1]) * TEXT_BG,
+                    );
+                    out.bgra_pixels[idx + 2] = clamp_u8(
+                        text_bgr[2] * TEXT_ALPHA + f32::from(out.bgra_pixels[idx + 2]) * TEXT_BG,
+                    );
+                }
+            }
+            line_y = line_y.saturating_add(line_pitch);
+        }
+    }
+
+    Ok(out)
 }
 
 /// Applies all enabled stages of `spec` sequentially to `frame`.
 pub fn apply_perturbation(
     frame: &FrameBuffer,
-    _profile: &VisionProfile,
-    _spec: &PerturbationSpec,
+    profile: &VisionProfile,
+    spec: &PerturbationSpec,
 ) -> Result<FrameBuffer, VisionError> {
     crate::validate_frame_buffer(frame)?;
-    Ok(frame.clone())
+
+    let mut current = frame.clone();
+    if let Some(bc) = spec.brightness_contrast {
+        current = apply_brightness_contrast(&current, bc)?;
+    }
+    if let Some(nt) = spec.night_tint {
+        current = apply_night_tint(&current, nt)?;
+    }
+    if let Some(jitter) = spec.jitter {
+        current = apply_positional_jitter(&current, jitter)?;
+    }
+    for &kind in &spec.occlusions {
+        current = apply_hud_occlusion(&current, profile, kind)?;
+    }
+
+    Ok(current)
+}
+
+fn sample_f32_inclusive(rng: &mut ChaCha8Rng, lo: f32, hi: f32) -> f32 {
+    if (hi - lo).abs() <= f32::EPSILON {
+        lo
+    } else {
+        rng.random_range(lo..=hi)
+    }
+}
+
+fn sample_signed_jitter(rng: &mut ChaCha8Rng, min_px: u8, max_px: u8) -> i32 {
+    let mag = i32::from(rng.random_range(min_px..=max_px));
+    if rng.random_range(0u8..=1u8) == 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+fn sample_brightness_contrast(
+    rng: &mut ChaCha8Rng,
+    config: PerturbationPresetConfig,
+) -> BrightnessContrastParams {
+    let min_mag = 6.0f32.min(config.max_brightness_delta);
+    let mag = sample_f32_inclusive(rng, min_mag, config.max_brightness_delta);
+    let sign = if rng.random_range(0u8..=1u8) == 0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let contrast_factor =
+        sample_f32_inclusive(rng, config.min_contrast_factor, config.max_contrast_factor);
+    BrightnessContrastParams {
+        brightness_delta: mag * sign,
+        contrast_factor,
+    }
+}
+
+fn sample_night_tint(rng: &mut ChaCha8Rng) -> NightTintParams {
+    NightTintParams {
+        luminance_scale: sample_f32_inclusive(rng, 0.58, 0.76),
+        red_scale: sample_f32_inclusive(rng, 0.74, 0.86),
+        green_scale: sample_f32_inclusive(rng, 0.84, 0.94),
+        blue_boost: sample_f32_inclusive(rng, 16.0, 28.0),
+    }
+}
+
+fn sample_jitter_pair(rng: &mut ChaCha8Rng, config: PerturbationPresetConfig) -> JitterParams {
+    JitterParams {
+        dx: sample_signed_jitter(rng, config.min_jitter_px, config.max_jitter_px),
+        dy: sample_signed_jitter(rng, config.min_jitter_px, config.max_jitter_px),
+    }
 }
 
 /// Deterministically generates 7 labeled perturbation recipes from `base_seed` via `ChaCha8Rng`.
 pub fn generate_seeded_perturbations(
-    _base_seed: u64,
-    _config: PerturbationPresetConfig,
+    base_seed: u64,
+    config: PerturbationPresetConfig,
 ) -> Vec<PerturbationSpec> {
-    Vec::new()
+    let cfg = config.sanitized();
+    let mut rng = ChaCha8Rng::seed_from_u64(base_seed);
+
+    let bc_1 = sample_brightness_contrast(&mut rng, cfg);
+    let nt_2 = sample_night_tint(&mut rng);
+    let jit_3 = sample_jitter_pair(&mut rng, cfg);
+    let bc_4 = sample_brightness_contrast(&mut rng, cfg);
+    let nt_4 = sample_night_tint(&mut rng);
+    let jit_4 = sample_jitter_pair(&mut rng, cfg);
+    let jit_5 = sample_jitter_pair(&mut rng, cfg);
+    let jit_6 = sample_jitter_pair(&mut rng, cfg);
+    let bc_7 = sample_brightness_contrast(&mut rng, cfg);
+
+    vec![
+        PerturbationSpec {
+            label: "brightness_contrast".to_owned(),
+            seed: base_seed,
+            brightness_contrast: Some(bc_1),
+            night_tint: None,
+            jitter: None,
+            occlusions: Vec::new(),
+        },
+        PerturbationSpec {
+            label: "night_tint".to_owned(),
+            seed: base_seed.wrapping_add(1),
+            brightness_contrast: None,
+            night_tint: Some(nt_2),
+            jitter: None,
+            occlusions: Vec::new(),
+        },
+        PerturbationSpec {
+            label: "positional_jitter".to_owned(),
+            seed: base_seed.wrapping_add(2),
+            brightness_contrast: None,
+            night_tint: None,
+            jitter: Some(jit_3),
+            occlusions: Vec::new(),
+        },
+        PerturbationSpec {
+            label: "lighting_and_jitter".to_owned(),
+            seed: base_seed.wrapping_add(3),
+            brightness_contrast: Some(bc_4),
+            night_tint: Some(nt_4),
+            jitter: Some(jit_4),
+            occlusions: Vec::new(),
+        },
+        PerturbationSpec {
+            label: "chat_occlusion".to_owned(),
+            seed: base_seed.wrapping_add(4),
+            brightness_contrast: None,
+            night_tint: None,
+            jitter: Some(jit_5),
+            occlusions: vec![OcclusionKind::Chat],
+        },
+        PerturbationSpec {
+            label: "leaderboard_occlusion".to_owned(),
+            seed: base_seed.wrapping_add(5),
+            brightness_contrast: None,
+            night_tint: None,
+            jitter: Some(jit_6),
+            occlusions: vec![OcclusionKind::Leaderboard],
+        },
+        PerturbationSpec {
+            label: "top_banner_occlusion".to_owned(),
+            seed: base_seed.wrapping_add(6),
+            brightness_contrast: Some(bc_7),
+            night_tint: None,
+            jitter: None,
+            occlusions: vec![OcclusionKind::TopBanner],
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -333,7 +672,13 @@ mod tests {
             "expected at least 4 specs exercising 2..=4 px positional jitter"
         );
 
-        let base = make_frame(320, 180, 1.0, [220, 180, 120, 255]);
+        let mut base = make_frame(320, 180, 1.0, [220, 180, 120, 255]);
+        // Paint a centered non-uniform feature block so positional jitter visibly shifts pixels.
+        for y in 70..110 {
+            for x in 120..200 {
+                set_pixel(&mut base, x, y, [40, 160, 235, 255]);
+            }
+        }
         for spec in &specs_a {
             let out_a = apply_perturbation(&base, &profile, spec).unwrap();
             let out_b = apply_perturbation(&base, &profile, spec).unwrap();
@@ -342,8 +687,8 @@ mod tests {
                 "apply_perturbation must be bit-exact reproducible for {}",
                 spec.label
             );
-            assert_ne!(
-                out_a.bgra_pixels, base.bgra_pixels,
+            assert!(
+                out_a.bgra_pixels != base.bgra_pixels,
                 "perturbation {} must visibly transform the source frame",
                 spec.label
             );
@@ -423,10 +768,10 @@ mod tests {
             marker,
             "feature at (6, 7) shifted by (+3, -2) must land at (9, 5)"
         );
-        // Edge clamp: destination x=0..3 with dx=+3 reads clamped src_x=0 (never wraps right_edge!)
-        assert_eq!(get_pixel(&shifted, 0, 7), left_edge);
-        assert_eq!(get_pixel(&shifted, 2, 7), left_edge);
-        assert_ne!(get_pixel(&shifted, 0, 7), right_edge);
+        // Edge clamp: with dx=+3, dy=-2, destination (0..=3, 3) reads clamped src_x=0, src_y=5 (never wraps right_edge!)
+        assert_eq!(get_pixel(&shifted, 0, 3), left_edge);
+        assert_eq!(get_pixel(&shifted, 2, 3), left_edge);
+        assert_ne!(get_pixel(&shifted, 0, 3), right_edge);
 
         // Minimal 1x1 valid frame does not panic
         let tiny = make_frame(1, 1, 1.0, [42, 43, 44, 255]);
