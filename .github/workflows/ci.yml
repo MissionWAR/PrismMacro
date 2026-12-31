@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  linux-pure-and-ui:
+    name: Linux — Pure Crates, Safety Guardrails & UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck frontend
+        run: pnpm typecheck
+
+      - name: Run headless Vitest UI & mockIPC suite
+        run: pnpm test --run
+
+      - name: Build production frontend bundle
+        run: pnpm build
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run pure OS-independent Rust crates test suite
+        run: cargo test -p prism-protocol -p prism-ports -p prism-plugins-api -p prism-vision -p prism-core -p prism-sim-harness
+
+      - name: Verify zero ts-rs binding drift
+        run: cargo test -p prism-protocol ts_bindings_are_up_to_date
+
+      - name: Verify Layer 1 external safety boundaries
+        run: cargo test -p prism-sim-harness --test safety_boundaries
+
+      - name: Verify golden JSON input trace snapshots
+        run: cargo test -p prism-sim-harness --test trace_snapshots
+
+      - name: Verify 12-hour seeded chaos soak invariants
+        run: cargo test -p prism-sim-harness --test soak_12h
+
+      - name: Run prism-sim CLI timeline smoke check
+        run: cargo run -p prism-sim-harness --bin prism-sim -- --scenario quick-gather
+
+      - name: Enforce Layer 2 Clippy guardrails on pure crates
+        run: cargo clippy -p prism-protocol -p prism-ports -p prism-plugins-api -p prism-vision -p prism-core -p prism-sim-harness --all-targets -- -D warnings
+
+      - name: Enforce Layer 3 cargo-deny supply-chain & crate-isolation policy
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  windows-full-workspace:
+    name: Windows — Full Workspace, Win32 Stub & Tauri Host
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck frontend
+        run: pnpm typecheck
+
+      - name: Run headless Vitest UI & mockIPC suite
+        run: pnpm test --run
+
+      - name: Build production frontend bundle before Tauri host compilation
+        run: pnpm build
+
+      - name: Run full Windows Cargo workspace test suite
+        run: cargo test --workspace
+
+      - name: Run prism-sim CLI timeline smoke check on Windows
+        run: cargo run -p prism-sim-harness --bin prism-sim -- --scenario quick-gather
+
+      - name: Enforce Layer 2 Clippy guardrails across full workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
