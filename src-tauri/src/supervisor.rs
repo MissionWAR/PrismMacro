@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 use prism_core::{ConfigStore, EngineError, EngineRunner, EngineTickReport, SafeInputController};
 use prism_platform_win32::Win32AdapterStub;
 use prism_plugins_api::StubGatherStrategy;
-use prism_ports::RunSignal;
-#[cfg(test)]
-use prism_ports::SignalState;
+use prism_ports::{RunSignal, SignalState};
 use prism_protocol::{
     AppConfig, DEFAULT_PROFILE_NAME, EngineSnapshot, IpcError, IpcErrorCode, LifecycleState,
     LogEvent, LogLevel, MacroCommand, RunMode, SNAPSHOT_MIN_INTERVAL_MS,
@@ -286,11 +284,13 @@ fn worker_loop(shared: Arc<SupervisorShared>) {
         }
 
         // Pace the next tick using Condvar::wait_timeout (zero std::thread::sleep) so Stop,
-        // Pause, and Drop wake immediately.
+        // Pause, and Drop wake immediately. Keep pacing during FocusLost when
+        // auto_pause_on_focus_loss == false so the worker does not busy-spin at 100% CPU.
         let guard = lock_unpoisoned(&shared.state);
+        let signal_state = shared.signal.state();
         if !shared.shutdown.load(Ordering::Acquire)
             && guard.engine.lifecycle() == LifecycleState::Running
-            && !shared.signal.is_interrupted()
+            && matches!(signal_state, SignalState::Running | SignalState::FocusLost)
         {
             let _ = shared
                 .wakeup
@@ -896,5 +896,55 @@ mod tests {
         let stopped = supervisor.stop_macro().unwrap();
         assert_eq!(stopped.lifecycle, LifecycleState::Idle);
         assert_eq!(recorder.held_count(), 0);
+    }
+
+    #[test]
+    fn supervisor_paces_focus_lost_ticks_without_spin_or_log_flood_when_auto_pause_disabled() {
+        let temp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(temp.path().to_path_buf());
+        let cfg = AppConfig {
+            auto_pause_on_focus_loss: false,
+            ..AppConfig::default()
+        };
+        store.save_profile(DEFAULT_PROFILE_NAME, &cfg).unwrap();
+
+        let sink = RecordingTelemetrySink::new();
+        // RunMode::Live uses Win32AdapterStub whose find_game_window() returns Ok(None).
+        let supervisor = MacroSupervisor::new(RunMode::Live, store, sink.clone()).unwrap();
+
+        let started = supervisor.start_macro().unwrap();
+        assert_eq!(started.lifecycle, LifecycleState::Running);
+
+        // Wait for the initial focus-lost warning log to arrive.
+        let saw_warn = sink.wait_until(Duration::from_secs(2), |rec| {
+            rec.logs.iter().any(|l| l.level == LogLevel::Warn)
+        });
+        assert!(saw_warn, "expected initial focus-lost Warn log");
+
+        // Wait ~260ms without busy-spinning and ensure neither Warn logs nor snapshots flood.
+        let _ = sink.wait_until(Duration::from_millis(260), |_| false);
+
+        let warn_count = sink
+            .logs()
+            .iter()
+            .filter(|l| l.level == LogLevel::Warn)
+            .count();
+        assert_eq!(
+            warn_count, 1,
+            "expected exactly 1 deduplicated focus-lost Warn log, observed {warn_count}"
+        );
+
+        let running_snaps = sink
+            .snapshots()
+            .iter()
+            .filter(|(_, s)| s.lifecycle == LifecycleState::Running)
+            .count();
+        assert!(
+            running_snaps <= 6,
+            "expected paced Running snapshots (<= 6 in ~260ms), observed {running_snaps}"
+        );
+
+        let stopped = supervisor.stop_macro().unwrap();
+        assert_eq!(stopped.lifecycle, LifecycleState::Idle);
     }
 }

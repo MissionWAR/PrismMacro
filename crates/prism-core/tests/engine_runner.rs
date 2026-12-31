@@ -903,3 +903,55 @@ fn engine_runner_ipc_error_conversion_is_sanitized() {
         );
     }
 }
+
+#[test]
+fn engine_runner_deduplicates_consecutive_focus_lost_warnings_when_auto_pause_disabled() {
+    let cfg = AppConfig {
+        auto_pause_on_focus_loss: false,
+        ..AppConfig::default()
+    };
+    let (mut runner, _, handle, window_manager, _) = build_stub_runner(cfg);
+    runner.start().unwrap();
+
+    // First unfocused tick emits exactly one Warn log and keeps lifecycle Running.
+    window_manager.set_foreground(false);
+    let first = runner.tick().unwrap();
+    assert_eq!(first.snapshot.lifecycle, LifecycleState::Running);
+    assert_eq!(
+        first
+            .logs
+            .iter()
+            .filter(|l| l.level == LogLevel::Warn)
+            .count(),
+        1
+    );
+
+    // Subsequent consecutive unfocused ticks emit zero duplicate Warn logs and zero input.
+    for _ in 0..5 {
+        let next = runner.tick().unwrap();
+        assert_eq!(next.snapshot.lifecycle, LifecycleState::Running);
+        assert!(
+            next.logs.is_empty(),
+            "consecutive unfocused ticks must not flood duplicate Warn logs"
+        );
+    }
+    assert_eq!(handle.key_down_count(), 0);
+
+    // Regaining focus resumes ticking and resets deduplication.
+    window_manager.set_foreground(true);
+    let recovered = runner.tick().unwrap();
+    assert_eq!(recovered.step_outcome, StepOutcome::Completed);
+    assert_eq!(handle.key_down_count(), 1);
+
+    // Losing focus again emits one fresh Warn log.
+    window_manager.set_foreground(false);
+    let second_loss = runner.tick().unwrap();
+    assert_eq!(
+        second_loss
+            .logs
+            .iter()
+            .filter(|l| l.level == LogLevel::Warn)
+            .count(),
+        1
+    );
+}

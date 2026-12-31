@@ -150,6 +150,7 @@ pub struct EngineRunner<
     tick_count: u64,
     active_field: String,
     requires_hive_claim: bool,
+    focus_lost_logged: bool,
     signal: Arc<RunSignal>,
 }
 
@@ -197,6 +198,7 @@ where
             tick_count: 0,
             active_field: DEFAULT_ACTIVE_FIELD.to_owned(),
             requires_hive_claim: false,
+            focus_lost_logged: false,
             signal,
         })
     }
@@ -252,6 +254,7 @@ where
 
         self.lifecycle = LifecycleState::Starting;
         self.phase = GameplayPhase::Gathering;
+        self.focus_lost_logged = false;
         self.strategy.on_enter_field(&self.active_field);
         self.signal.request_run();
         self.lifecycle = LifecycleState::Running;
@@ -269,6 +272,7 @@ where
 
         self.signal.request_pause();
         self.input.release_all_held();
+        self.focus_lost_logged = false;
         self.lifecycle = LifecycleState::Paused;
         Ok(self.snapshot())
     }
@@ -282,6 +286,7 @@ where
             });
         }
 
+        self.focus_lost_logged = false;
         self.signal.request_run();
         self.lifecycle = LifecycleState::Running;
         Ok(self.snapshot())
@@ -291,6 +296,7 @@ where
     pub fn stop(&mut self) -> EngineSnapshot {
         self.signal.request_stop();
         self.input.release_all_held();
+        self.focus_lost_logged = false;
         if self.lifecycle != LifecycleState::Idle {
             self.lifecycle = LifecycleState::Stopping;
             self.lifecycle = LifecycleState::Idle;
@@ -379,6 +385,7 @@ where
         if self.signal.state() == SignalState::FocusLost {
             self.signal.request_run();
         }
+        self.focus_lost_logged = false;
 
         // Capture + Vision + Priority Arbitrator
         let frame = self.capture.capture_client_frame(window.id)?;
@@ -445,13 +452,24 @@ where
             SignalState::FocusLost => {
                 if self.config.auto_pause_on_focus_loss {
                     self.lifecycle = LifecycleState::Paused;
+                    self.focus_lost_logged = false;
+                    logs.push(LogEvent::new(
+                        self.input.now_ms(),
+                        LogLevel::Warn,
+                        LOG_TARGET_ENGINE,
+                        custom_message
+                            .unwrap_or("Game window focus lost; all held inputs released."),
+                    ));
+                } else if !self.focus_lost_logged {
+                    self.focus_lost_logged = true;
+                    logs.push(LogEvent::new(
+                        self.input.now_ms(),
+                        LogLevel::Warn,
+                        LOG_TARGET_ENGINE,
+                        custom_message
+                            .unwrap_or("Game window focus lost; all held inputs released."),
+                    ));
                 }
-                logs.push(LogEvent::new(
-                    self.input.now_ms(),
-                    LogLevel::Warn,
-                    LOG_TARGET_ENGINE,
-                    custom_message.unwrap_or("Game window focus lost; all held inputs released."),
-                ));
             }
             SignalState::Running => {}
         }
