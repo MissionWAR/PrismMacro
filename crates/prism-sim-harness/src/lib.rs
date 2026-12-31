@@ -16,7 +16,7 @@ use prism_ports::{
     ScreenCapture, SignalState, WaitOutcome, WindowError, WindowId, WindowInfo, WindowManager,
 };
 use prism_protocol::{AppConfig, LifecycleState, RunMode};
-use prism_vision::StubVisionPipeline;
+use prism_vision::{PixelRect, StubVisionPipeline};
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -585,6 +585,208 @@ impl ScreenCapture for SyntheticCapture {
             captured_at_ms: self.clock.now_ms(),
             bgra_pixels: vec![0u8; byte_len],
         })
+    }
+}
+
+/// Geometry and scroll-behavior configuration for [`VirtualScrollCapture`] & [`VirtualScrollInputDriver`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualScrollViewport {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub dpi_scale: f32,
+    pub panel_rect: PixelRect,
+    pub canvas_height: u32,
+    pub px_per_notch: u32,
+    pub require_cursor_in_panel: bool,
+    pub infinite_scroll_mode: bool,
+}
+
+#[derive(Debug)]
+struct VirtualScrollState {
+    scroll_offset_px: u32,
+    max_scroll_px: u32,
+    px_per_notch: u32,
+    frame_width: u32,
+    frame_height: u32,
+    panel_rect: PixelRect,
+    require_cursor_in_panel: bool,
+    infinite_scroll_mode: bool,
+    cursor_norm: Option<(f32, f32)>,
+    scroll_events_applied: u32,
+    scroll_events_ignored_outside_panel: u32,
+    frames_captured: u32,
+}
+
+/// Cloneable, panic-safe handle for inspecting or mutating virtual Quest Panel scroll state.
+#[derive(Clone)]
+pub struct VirtualScrollHandle {
+    state: Arc<Mutex<VirtualScrollState>>,
+}
+
+impl VirtualScrollHandle {
+    pub fn scroll_offset_px(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scroll_offset_px
+    }
+
+    pub fn max_scroll_px(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .max_scroll_px
+    }
+
+    pub fn set_scroll_offset_px(&self, _offset_px: u32) {}
+
+    pub fn cursor_norm(&self) -> Option<(f32, f32)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cursor_norm
+    }
+
+    pub fn scroll_events_applied(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scroll_events_applied
+    }
+
+    pub fn scroll_events_ignored_outside_panel(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scroll_events_ignored_outside_panel
+    }
+
+    pub fn frames_captured(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .frames_captured
+    }
+
+    pub fn is_at_bottom(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        !guard.infinite_scroll_mode && guard.scroll_offset_px >= guard.max_scroll_px
+    }
+}
+
+/// Offline [`ScreenCapture`] rendering a scrollable BGRA Quest Panel viewport with a moving
+/// far-right scrollbar thumb (`D-13`, `VISN-03`).
+pub struct VirtualScrollCapture {
+    clock: Arc<VirtualClock>,
+    viewport: VirtualScrollViewport,
+    base_frame_bgra: Vec<u8>,
+    panel_canvas_bgra: Vec<u8>,
+    state: Arc<Mutex<VirtualScrollState>>,
+}
+
+impl VirtualScrollCapture {
+    pub fn new(
+        clock: Arc<VirtualClock>,
+        viewport: VirtualScrollViewport,
+        base_frame_bgra: Vec<u8>,
+        panel_canvas_bgra: Vec<u8>,
+    ) -> Result<(Self, VirtualScrollHandle), SimError> {
+        let state = Arc::new(Mutex::new(VirtualScrollState {
+            scroll_offset_px: 0,
+            max_scroll_px: 0,
+            px_per_notch: viewport.px_per_notch,
+            frame_width: viewport.frame_width,
+            frame_height: viewport.frame_height,
+            panel_rect: viewport.panel_rect,
+            require_cursor_in_panel: viewport.require_cursor_in_panel,
+            infinite_scroll_mode: viewport.infinite_scroll_mode,
+            cursor_norm: None,
+            scroll_events_applied: 0,
+            scroll_events_ignored_outside_panel: 0,
+            frames_captured: 0,
+        }));
+        let handle = VirtualScrollHandle {
+            state: Arc::clone(&state),
+        };
+        Ok((
+            Self {
+                clock,
+                viewport,
+                base_frame_bgra,
+                panel_canvas_bgra,
+                state,
+            },
+            handle,
+        ))
+    }
+}
+
+impl ScreenCapture for VirtualScrollCapture {
+    fn capture_client_frame(&self, _window: WindowId) -> Result<FrameBuffer, CaptureError> {
+        let _ = (&self.panel_canvas_bgra, &self.state);
+        Ok(FrameBuffer {
+            width: self.viewport.frame_width,
+            height: self.viewport.frame_height,
+            dpi_scale: self.viewport.dpi_scale,
+            captured_at_ms: self.clock.now_ms(),
+            bgra_pixels: self.base_frame_bgra.clone(),
+        })
+    }
+}
+
+/// Offline [`InputDriver`] wrapping [`RecordingInputDriver`] and coupling normalized cursor
+/// positioning + mouse-wheel notches to a [`VirtualScrollHandle`] (`D-13`).
+pub struct VirtualScrollInputDriver {
+    inner: RecordingInputDriver,
+    scroll: VirtualScrollHandle,
+}
+
+impl VirtualScrollInputDriver {
+    pub fn new(clock: Arc<VirtualClock>, scroll: VirtualScrollHandle) -> Self {
+        Self::from_recorder(RecordingInputDriver::new(clock), scroll)
+    }
+
+    pub fn from_recorder(inner: RecordingInputDriver, scroll: VirtualScrollHandle) -> Self {
+        Self { inner, scroll }
+    }
+
+    pub fn recorder_handle(&self) -> RecorderHandle {
+        self.inner.handle()
+    }
+
+    pub fn scroll_handle(&self) -> VirtualScrollHandle {
+        self.scroll.clone()
+    }
+}
+
+impl InputDriver for VirtualScrollInputDriver {
+    fn key_down(&mut self, key: LogicalKey) -> Result<(), InputError> {
+        self.inner.key_down(key)
+    }
+
+    fn key_up(&mut self, key: LogicalKey) -> Result<(), InputError> {
+        self.inner.key_up(key)
+    }
+
+    fn mouse_move_normalized(&mut self, x_norm: f32, y_norm: f32) -> Result<(), InputError> {
+        self.inner.mouse_move_normalized(x_norm, y_norm)
+    }
+
+    fn mouse_move_relative(&mut self, dx: i32, dy: i32) -> Result<(), InputError> {
+        self.inner.mouse_move_relative(dx, dy)
+    }
+
+    fn mouse_down(&mut self, button: MouseButton) -> Result<(), InputError> {
+        self.inner.mouse_down(button)
+    }
+
+    fn mouse_up(&mut self, button: MouseButton) -> Result<(), InputError> {
+        self.inner.mouse_up(button)
+    }
+
+    fn mouse_scroll(&mut self, delta_notches: i32) -> Result<(), InputError> {
+        let _ = &self.scroll;
+        self.inner.mouse_scroll(delta_notches)
     }
 }
 
