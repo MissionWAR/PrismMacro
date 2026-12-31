@@ -638,7 +638,14 @@ impl VirtualScrollHandle {
             .max_scroll_px
     }
 
-    pub fn set_scroll_offset_px(&self, _offset_px: u32) {}
+    pub fn set_scroll_offset_px(&self, offset_px: u32) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.scroll_offset_px = if guard.infinite_scroll_mode {
+            offset_px
+        } else {
+            offset_px.min(guard.max_scroll_px)
+        };
+    }
 
     pub fn cursor_norm(&self) -> Option<(f32, f32)> {
         self.state
@@ -691,9 +698,64 @@ impl VirtualScrollCapture {
         base_frame_bgra: Vec<u8>,
         panel_canvas_bgra: Vec<u8>,
     ) -> Result<(Self, VirtualScrollHandle), SimError> {
+        if viewport.frame_width == 0 || viewport.frame_height == 0 {
+            return Err(SimError::Io(
+                "virtual scroll frame dimensions must be non-zero".to_owned(),
+            ));
+        }
+        if !viewport.dpi_scale.is_finite() || viewport.dpi_scale <= 0.0 {
+            return Err(SimError::Io(
+                "virtual scroll dpi_scale must be finite and positive".to_owned(),
+            ));
+        }
+        if viewport.panel_rect.is_empty()
+            || viewport.panel_rect.right() > viewport.frame_width
+            || viewport.panel_rect.bottom() > viewport.frame_height
+        {
+            return Err(SimError::Io(
+                "virtual scroll panel_rect must be non-empty and contained within frame".to_owned(),
+            ));
+        }
+        if viewport.canvas_height < viewport.panel_rect.height {
+            return Err(SimError::Io(
+                "virtual scroll canvas_height must be >= panel_rect.height".to_owned(),
+            ));
+        }
+        if viewport.px_per_notch == 0 {
+            return Err(SimError::Io(
+                "virtual scroll px_per_notch must be >= 1".to_owned(),
+            ));
+        }
+
+        let expected_base_len = (viewport.frame_width as usize)
+            .checked_mul(viewport.frame_height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| SimError::Io("base frame BGRA dimensions overflow".to_owned()))?;
+        if base_frame_bgra.len() != expected_base_len {
+            return Err(SimError::Io(format!(
+                "base_frame_bgra length mismatch: expected {expected_base_len}, got {}",
+                base_frame_bgra.len()
+            )));
+        }
+
+        let expected_canvas_len = (viewport.panel_rect.width as usize)
+            .checked_mul(viewport.canvas_height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| SimError::Io("panel canvas BGRA dimensions overflow".to_owned()))?;
+        if panel_canvas_bgra.len() != expected_canvas_len {
+            return Err(SimError::Io(format!(
+                "panel_canvas_bgra length mismatch: expected {expected_canvas_len}, got {}",
+                panel_canvas_bgra.len()
+            )));
+        }
+
+        let max_scroll_px = viewport
+            .canvas_height
+            .saturating_sub(viewport.panel_rect.height);
+
         let state = Arc::new(Mutex::new(VirtualScrollState {
             scroll_offset_px: 0,
-            max_scroll_px: 0,
+            max_scroll_px,
             px_per_notch: viewport.px_per_notch,
             frame_width: viewport.frame_width,
             frame_height: viewport.frame_height,
@@ -723,13 +785,139 @@ impl VirtualScrollCapture {
 
 impl ScreenCapture for VirtualScrollCapture {
     fn capture_client_frame(&self, _window: WindowId) -> Result<FrameBuffer, CaptureError> {
-        let _ = (&self.panel_canvas_bgra, &self.state);
+        let (scroll_offset_px, max_scroll_px, infinite_scroll_mode) = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.frames_captured = guard.frames_captured.saturating_add(1);
+            (
+                guard.scroll_offset_px,
+                guard.max_scroll_px,
+                guard.infinite_scroll_mode,
+            )
+        };
+
+        let mut bgra_pixels = self.base_frame_bgra.clone();
+        let fw = self.viewport.frame_width as usize;
+        let panel = self.viewport.panel_rect;
+        let pw = panel.width as usize;
+        let panel_row_bytes = pw
+            .checked_mul(4)
+            .ok_or_else(|| CaptureError::CaptureFailed("panel row bytes overflow".to_owned()))?;
+
+        if infinite_scroll_mode {
+            for vy in 0..panel.height {
+                let fy = (panel.y + vy) as usize;
+                let dst_start = fy
+                    .checked_mul(fw)
+                    .and_then(|base| base.checked_add(panel.x as usize))
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| {
+                        CaptureError::CaptureFailed("virtual scroll dst offset overflow".to_owned())
+                    })?;
+                let dst_end = dst_start.checked_add(panel_row_bytes).ok_or_else(|| {
+                    CaptureError::CaptureFailed("virtual scroll dst end overflow".to_owned())
+                })?;
+                let Some(dst_row) = bgra_pixels.get_mut(dst_start..dst_end) else {
+                    return Err(CaptureError::CaptureFailed(
+                        "virtual scroll destination row out of bounds".to_owned(),
+                    ));
+                };
+
+                let band = scroll_offset_px.wrapping_add(vy);
+                let step_seed = scroll_offset_px.wrapping_mul(37);
+                for (dx, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let b = ((step_seed.wrapping_add(band).wrapping_add(dx as u32)) % 220 + 20) as u8;
+                    let g = ((step_seed
+                        .wrapping_mul(3)
+                        .wrapping_add(band.wrapping_mul(2))
+                        .wrapping_add(dx as u32))
+                        % 220
+                        + 20) as u8;
+                    let r = ((step_seed
+                        .wrapping_mul(5)
+                        .wrapping_add(vy.wrapping_mul(3))
+                        .wrapping_add(dx as u32))
+                        % 220
+                        + 20) as u8;
+                    *px = [b, g, r, 255];
+                }
+            }
+        } else {
+            let clamped_offset = scroll_offset_px.min(max_scroll_px);
+            for vy in 0..panel.height {
+                let src_y = clamped_offset.saturating_add(vy) as usize;
+                let src_start = src_y
+                    .checked_mul(panel_row_bytes)
+                    .ok_or_else(|| CaptureError::CaptureFailed("canvas src offset overflow".to_owned()))?;
+                let src_end = src_start.checked_add(panel_row_bytes).ok_or_else(|| {
+                    CaptureError::CaptureFailed("canvas src end overflow".to_owned())
+                })?;
+                let Some(src_row) = self.panel_canvas_bgra.get(src_start..src_end) else {
+                    return Err(CaptureError::CaptureFailed(
+                        "panel canvas row out of bounds".to_owned(),
+                    ));
+                };
+
+                let fy = (panel.y + vy) as usize;
+                let dst_start = fy
+                    .checked_mul(fw)
+                    .and_then(|base| base.checked_add(panel.x as usize))
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| {
+                        CaptureError::CaptureFailed("frame dst offset overflow".to_owned())
+                    })?;
+                let dst_end = dst_start.checked_add(panel_row_bytes).ok_or_else(|| {
+                    CaptureError::CaptureFailed("frame dst end overflow".to_owned())
+                })?;
+                let Some(dst_row) = bgra_pixels.get_mut(dst_start..dst_end) else {
+                    return Err(CaptureError::CaptureFailed(
+                        "frame destination row out of bounds".to_owned(),
+                    ));
+                };
+
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+
+        // Paint moving bright scrollbar thumb strictly inside the rightmost 5% of panel_rect.
+        let thumb_w = (panel.width / 20).max(2).min(panel.width);
+        let thumb_x0 = panel.right().saturating_sub(thumb_w);
+        let thumb_h = (panel.height / 6).clamp(8, panel.height);
+        let track_travel = panel.height.saturating_sub(thumb_h);
+        let thumb_rel_y = if infinite_scroll_mode {
+            if track_travel > 0 {
+                scroll_offset_px % track_travel
+            } else {
+                0
+            }
+        } else if max_scroll_px > 0 {
+            let frac = (scroll_offset_px.min(max_scroll_px) as f32) / (max_scroll_px as f32);
+            ((track_travel as f32) * frac).round() as u32
+        } else {
+            0
+        };
+        let thumb_y0 = panel.y.saturating_add(thumb_rel_y);
+        let thumb_y1 = thumb_y0.saturating_add(thumb_h).min(panel.bottom());
+
+        for y in thumb_y0..thumb_y1 {
+            for x in thumb_x0..panel.right() {
+                let off = (y as usize)
+                    .checked_mul(fw)
+                    .and_then(|row| row.checked_add(x as usize))
+                    .and_then(|px| px.checked_mul(4));
+                if let Some(idx) = off
+                    && let Some(px) = bgra_pixels.get_mut(idx..idx + 4)
+                {
+                    px.copy_from_slice(&[236, 236, 236, 255]);
+                }
+            }
+        }
+
         Ok(FrameBuffer {
             width: self.viewport.frame_width,
             height: self.viewport.frame_height,
             dpi_scale: self.viewport.dpi_scale,
             captured_at_ms: self.clock.now_ms(),
-            bgra_pixels: self.base_frame_bgra.clone(),
+            bgra_pixels,
         })
     }
 }
@@ -769,7 +957,10 @@ impl InputDriver for VirtualScrollInputDriver {
     }
 
     fn mouse_move_normalized(&mut self, x_norm: f32, y_norm: f32) -> Result<(), InputError> {
-        self.inner.mouse_move_normalized(x_norm, y_norm)
+        self.inner.mouse_move_normalized(x_norm, y_norm)?;
+        let mut guard = self.scroll.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.cursor_norm = Some((x_norm, y_norm));
+        Ok(())
     }
 
     fn mouse_move_relative(&mut self, dx: i32, dy: i32) -> Result<(), InputError> {
@@ -785,8 +976,40 @@ impl InputDriver for VirtualScrollInputDriver {
     }
 
     fn mouse_scroll(&mut self, delta_notches: i32) -> Result<(), InputError> {
-        let _ = &self.scroll;
-        self.inner.mouse_scroll(delta_notches)
+        self.inner.mouse_scroll(delta_notches)?;
+        let mut guard = self.scroll.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.require_cursor_in_panel {
+            let inside = guard.cursor_norm.is_some_and(|(x_norm, y_norm)| {
+                let px = x_norm * (guard.frame_width as f32);
+                let py = y_norm * (guard.frame_height as f32);
+                let rect = guard.panel_rect;
+                px >= (rect.x as f32)
+                    && px < (rect.right() as f32)
+                    && py >= (rect.y as f32)
+                    && py < (rect.bottom() as f32)
+            });
+            if !inside {
+                guard.scroll_events_ignored_outside_panel =
+                    guard.scroll_events_ignored_outside_panel.saturating_add(1);
+                return Ok(());
+            }
+        }
+
+        let delta_px = delta_notches
+            .unsigned_abs()
+            .saturating_mul(guard.px_per_notch);
+        if delta_notches < 0 {
+            let next = guard.scroll_offset_px.saturating_add(delta_px);
+            guard.scroll_offset_px = if guard.infinite_scroll_mode {
+                next
+            } else {
+                next.min(guard.max_scroll_px)
+            };
+        } else if delta_notches > 0 {
+            guard.scroll_offset_px = guard.scroll_offset_px.saturating_sub(delta_px);
+        }
+        guard.scroll_events_applied = guard.scroll_events_applied.saturating_add(1);
+        Ok(())
     }
 }
 
