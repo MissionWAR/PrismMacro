@@ -3,7 +3,7 @@
 
 use prism_ports::FrameBuffer;
 
-use crate::color::{bgra_pixel_at, bgra_to_hsv, bgra_to_luma, hue_in_range};
+use crate::color::{bgr_to_hsv, bgr_to_luma, hue_in_range};
 use crate::profile::{HueRange, RoiId, VisionProfile};
 use crate::viewport::ViewportMapper;
 use crate::{HudAnchors, PixelRect};
@@ -41,14 +41,19 @@ fn collect_interior_sample_rows(roi: PixelRect) -> Vec<u32> {
     let upper_end = (y_min.saturating_add(band_h)).min(y_max);
     let lower_start = y_max.saturating_sub(band_h).max(y_min);
 
-    let mut rows = Vec::with_capacity((band_h as usize) * 2);
-    for y in y_min..upper_end {
-        rows.push(y);
+    // Pick up to 2 representative rows in the upper 30% band and 2 in the lower 30% band
+    // to resist centered white numeric labels while keeping hot-path reads minimal (D-07).
+    let mut rows = Vec::with_capacity(4);
+    rows.push(y_min);
+    if upper_end > y_min + 1 {
+        rows.push(upper_end - 1);
     }
-    for y in lower_start..y_max {
-        if y >= upper_end {
-            rows.push(y);
-        }
+    if lower_start >= upper_end {
+        rows.push(lower_start);
+    }
+    let last_row = y_max - 1;
+    if last_row > lower_start && !rows.contains(&last_row) {
+        rows.push(last_row);
     }
     rows
 }
@@ -58,14 +63,18 @@ fn strip_mean_luma(frame: &FrameBuffer, rect: PixelRect) -> Option<f32> {
     if clamped.is_empty() {
         return None;
     }
-    let step_x = (clamped.width / 80).max(1);
+    let step_x = (clamped.width / 48).max(1);
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
     let mut sum = 0u64;
     let mut count = 0u64;
     for y in clamped.y..clamped.bottom() {
+        let row_base = (y as usize).saturating_mul(stride);
         let mut x = clamped.x;
         while x < clamped.right() {
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
-                sum = sum.saturating_add(u64::from(bgra_to_luma(px)));
+            let idx = row_base.saturating_add((x as usize).saturating_mul(4));
+            if let Some(px) = pixels.get(idx..idx + 4) {
+                sum = sum.saturating_add(u64::from(bgr_to_luma(px[0], px[1], px[2])));
                 count = count.saturating_add(1);
             }
             x = x.saturating_add(step_x);
@@ -108,37 +117,68 @@ pub fn detect_pollen_fill(
         return PollenDetectionResult::default();
     }
 
-    let width = roi.width as usize;
-    let mut cols = Vec::with_capacity(width);
+    let col_step = (roi.width / 120).clamp(1, 4);
+    let sampled_cols = (roi.width.saturating_add(col_step - 1) / col_step) as usize;
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+
+    let unfilled_max_v_u8 = (pt.unfilled_max_value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let unfilled_max_sat_pct = (pt.unfilled_max_saturation.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let warm_min_v_u8 = (pt.min_value.clamp(0.0, 1.0) * 255.0).floor() as u8;
+    let warm_min_sat_pct = (pt.min_saturation.clamp(0.0, 1.0) * 100.0).floor() as u32;
+    let fast_warm_sector = pt.hue_min_deg <= 0.0 && pt.hue_max_deg >= 60.0;
+
+    let mut cols = Vec::with_capacity(sampled_cols);
     let mut interior_luma_sum = 0u64;
     let mut interior_samples = 0u64;
 
-    for dx in 0..roi.width {
-        let x = roi.x.saturating_add(dx);
+    for col_idx in 0..sampled_cols {
+        let x = roi.x.saturating_add((col_idx as u32).saturating_mul(col_step));
+        let x_off = (x as usize).saturating_mul(4);
         let mut filled = 0usize;
         let mut unfilled = 0usize;
         let mut text = 0usize;
         let mut other = 0usize;
 
         for &y in &sample_rows {
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
-                let hsv = bgra_to_hsv(px);
-                interior_luma_sum = interior_luma_sum.saturating_add(u64::from(bgra_to_luma(px)));
-                interior_samples = interior_samples.saturating_add(1);
+            let idx = (y as usize).saturating_mul(stride).saturating_add(x_off);
+            if let Some(px) = pixels.get(idx..idx + 4) {
+                let b = px[0];
+                let g = px[1];
+                let r = px[2];
+                let luma = ((299u32 * u32::from(r)
+                    + 587u32 * u32::from(g)
+                    + 114u32 * u32::from(b))
+                    / 1000) as u8;
+                interior_luma_sum += u64::from(luma);
+                interior_samples += 1;
 
-                let is_warm_fill =
-                    (hue_in_range(hsv.h, primary_hue) || hue_in_range(hsv.h, wrap_hue))
-                        && hsv.s >= pt.min_saturation
-                        && hsv.v >= pt.min_value;
-                let is_unfilled =
-                    hsv.v <= pt.unfilled_max_value && hsv.s <= pt.unfilled_max_saturation;
-                let is_text = hsv.s <= 0.25 && hsv.v >= 0.65;
+                let max = r.max(g).max(b);
+                let min = r.min(g).min(b);
+                let delta = max - min;
 
-                if is_warm_fill {
-                    filled += 1;
-                } else if is_unfilled {
+                if max <= unfilled_max_v_u8
+                    && (max == 0 || u32::from(delta) * 100 <= u32::from(max) * unfilled_max_sat_pct)
+                {
                     unfilled += 1;
-                } else if is_text {
+                } else if r > b
+                    && max >= warm_min_v_u8
+                    && u32::from(delta) * 100 >= u32::from(max) * warm_min_sat_pct
+                {
+                    let is_warm = if fast_warm_sector && r >= g && g >= b {
+                        true
+                    } else {
+                        let hsv = bgr_to_hsv(b, g, r);
+                        (hue_in_range(hsv.h, primary_hue) || hue_in_range(hsv.h, wrap_hue))
+                            && hsv.s >= pt.min_saturation
+                            && hsv.v >= pt.min_value
+                    };
+                    if is_warm {
+                        filled += 1;
+                    } else {
+                        other += 1;
+                    }
+                } else if max >= 165 && u32::from(delta) * 100 <= u32::from(max) * 25 {
                     text += 1;
                 } else {
                     other += 1;
@@ -146,8 +186,6 @@ pub fn detect_pollen_fill(
             }
         }
 
-        // Prefer Filled when >= 1/3 of sampled upper+lower rows match warm pollen fill so
-        // centered white numeric labels never truncate fill readings.
         let state = if filled.saturating_mul(3) >= row_count {
             ColState::Filled
         } else if unfilled > 0 && unfilled >= text && unfilled >= other {
@@ -162,7 +200,7 @@ pub fn detect_pollen_fill(
 
     // Single linear pass: bridge contiguous TextGap runs bounded by max_text_gap_frac when
     // flanked by Filled columns on both sides.
-    let max_gap = ((roi.width as f32) * pt.max_text_gap_frac)
+    let max_gap = ((sampled_cols as f32) * pt.max_text_gap_frac)
         .ceil()
         .max(1.0) as usize;
     let mut i = 0usize;
@@ -197,7 +235,7 @@ pub fn detect_pollen_fill(
         }
     }
 
-    let bar_coverage = (filled_count + unfilled_count + text_count) as f32 / width as f32;
+    let bar_coverage = (filled_count + unfilled_count + text_count) as f32 / sampled_cols as f32;
     let has_anchor = anchors.pollen_bar.is_some();
 
     let bar_present = if bar_coverage < 0.55 {
@@ -227,7 +265,7 @@ pub fn detect_pollen_fill(
         return PollenDetectionResult::default();
     }
 
-    // Measure contiguous left-to-right fill extent (tolerating up to 2 px left inset border).
+    // Measure contiguous left-to-right fill extent (tolerating up to ~2 px left inset border).
     let left_limit = cols.len().min(3);
     let fill_start = cols[..left_limit]
         .iter()
@@ -244,7 +282,7 @@ pub fn detect_pollen_fill(
         }
     };
 
-    let bag_fill_pct = ((filled_span as f32 / width as f32) * 100.0).clamp(0.0, 100.0);
+    let bag_fill_pct = ((filled_span as f32 / sampled_cols as f32) * 100.0).clamp(0.0, 100.0);
     let base_confidence = (0.85 + 0.15 * bar_coverage).clamp(0.0, 1.0);
     let confidence = if has_anchor {
         base_confidence
@@ -268,10 +306,17 @@ mod tests {
     use crate::profile::{RoiId, VisionProfile};
 
     fn make_solid_frame(width: u32, height: u32, dpi_scale: f32, bgra: [u8; 4]) -> FrameBuffer {
-        let pixel_count = (width as usize) * (height as usize);
-        let mut pixels = Vec::with_capacity(pixel_count * 4);
-        for _ in 0..pixel_count {
-            pixels.extend_from_slice(&bgra);
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let mut pixels = vec![0u8; byte_len];
+        let mut tile = [0u8; 4096];
+        for chunk in tile.as_chunks_mut::<4>().0 {
+            *chunk = bgra;
+        }
+        let mut offset = 0usize;
+        while offset < byte_len {
+            let take = (byte_len - offset).min(tile.len());
+            pixels[offset..offset + take].copy_from_slice(&tile[..take]);
+            offset += take;
         }
         FrameBuffer {
             width,
@@ -293,8 +338,6 @@ mod tests {
     }
 
     fn pollen_hue_for_pct(fill_pct: f32, night: bool) -> [u8; 4] {
-        // BSS pollen transitions from yellow -> amber -> orange -> red as bag fills.
-        // Night lighting lowers overall brightness slightly while preserving warm hue/saturation.
         let (r, g, b): (u8, u8, u8) = if fill_pct < 40.0 {
             (245, 225, 40)
         } else if fill_pct < 75.0 {
@@ -350,7 +393,6 @@ mod tests {
             );
         }
 
-        // Draw white numeric overlay text ("125,000 / 250,000") across the center of the bar.
         let text_w = ((fill_band.width as f32) * 0.10).round() as u32;
         let text_x = fill_band.x + (fill_band.width.saturating_sub(text_w)) / 2;
         let (text_y, text_h) = if full_height_text_gap {
@@ -382,9 +424,6 @@ mod tests {
         ] {
             for target_pct in [0.0f32, 25.0, 50.0, 75.0, 96.0, 100.0] {
                 for full_height_gap in [false, true] {
-                    // For 50% fill with a full-height gap sitting directly on top of the fill
-                    // boundary (45%..55%), the gap only bridges when filled pixels exist on BOTH
-                    // sides; test full-height gap bridging specifically when fill extends past center.
                     if full_height_gap && (target_pct > 40.0 && target_pct < 60.0) {
                         continue;
                     }
@@ -429,7 +468,6 @@ mod tests {
         let profile = VisionProfile::embedded_default().unwrap();
         let mapper = ViewportMapper::new(&profile);
 
-        // Anchor-loss fallback: bar drawn at proportional PollenFillBand, anchors.pollen_bar = None
         let mut frame = make_solid_frame(1920, 1080, 1.0, [235, 195, 130, 255]);
         let prop_band = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::PollenFillBand);
         fill_rect(&mut frame, prop_band, [36, 36, 40, 255]);
@@ -460,7 +498,6 @@ mod tests {
             profile.anchor_loss_confidence_scale
         );
 
-        // Blank loading screens must report bar_present = false, bag_fill_pct = 0.0, confidence = 0.0
         for bgra in [
             [0u8, 0, 0, 255],
             [28, 28, 28, 255],
@@ -474,7 +511,6 @@ mod tests {
             assert_eq!(res.confidence, 0.0);
         }
 
-        // Minimal 1x1 frame must never panic
         let tiny = make_solid_frame(1, 1, 1.0, [30, 175, 245, 255]);
         let res_tiny = detect_pollen_fill(&tiny, &profile, &mapper, &HudAnchors::default());
         assert!(!res_tiny.bar_present);

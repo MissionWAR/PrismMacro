@@ -23,10 +23,17 @@ fn make_solid_frame(
     captured_at_ms: u64,
     bgra: [u8; 4],
 ) -> FrameBuffer {
-    let pixel_count = (width as usize) * (height as usize);
-    let mut bgra_pixels = Vec::with_capacity(pixel_count * 4);
-    for _ in 0..pixel_count {
-        bgra_pixels.extend_from_slice(&bgra);
+    let byte_len = (width as usize) * (height as usize) * 4;
+    let mut bgra_pixels = vec![0u8; byte_len];
+    let mut tile = [0u8; 4096];
+    for chunk in tile.as_chunks_mut::<4>().0 {
+        *chunk = bgra;
+    }
+    let mut offset = 0usize;
+    while offset < byte_len {
+        let take = (byte_len - offset).min(tile.len());
+        bgra_pixels[offset..offset + take].copy_from_slice(&tile[..take]);
+        offset += take;
     }
     FrameBuffer {
         width,
@@ -485,21 +492,11 @@ fn handles_blank_loading_screens_1x1_and_occluded_anchors_without_error_and_reje
     let mut occluded = make_solid_frame(1920, 1080, 1.0, 99_000, DAY_SKY);
     let chat_roi = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::ChatOverlay);
     let lb_roi = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::LeaderboardOverlay);
+    let balloon_roi = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::HiveBalloon);
     draw_overlay(&mut occluded, chat_roi);
     draw_overlay(&mut occluded, lb_roi);
-    // Also place a fallback proportional pollen fill band to prove anchor-loss confidence scaling
-    let prop_band = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::PollenFillBand);
-    fill_rect(&mut occluded, prop_band, [36, 36, 40, 255]);
-    fill_rect(
-        &mut occluded,
-        PixelRect {
-            x: prop_band.x,
-            y: prop_band.y,
-            width: prop_band.width / 2,
-            height: prop_band.height,
-        },
-        [30, 180, 245, 255],
-    );
+    // Draw a visible balloon without topbar/pollen anchors to verify fallback confidence ceiling
+    draw_balloon(&mut occluded, balloon_roi);
 
     let occ_facts = pipeline
         .analyze(&occluded)
@@ -507,6 +504,8 @@ fn handles_blank_loading_screens_1x1_and_occluded_anchors_without_error_and_reje
     assert!(!occ_facts.hud_anchors_detected);
     assert!(occ_facts.chat_open);
     assert!(occ_facts.leaderboard_open);
+    assert!(occ_facts.hive_balloon_present);
+    assert!(occ_facts.confidences.hive_balloon > 0.0);
     assert_confidences_in_unit_range(occ_facts.confidences, scale_ceiling);
 
     // 4. Structurally invalid frames MUST still fail via validate_frame_buffer (T-02-12)

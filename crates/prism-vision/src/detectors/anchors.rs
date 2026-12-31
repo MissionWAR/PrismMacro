@@ -3,7 +3,7 @@
 
 use prism_ports::FrameBuffer;
 
-use crate::color::{bgra_pixel_at, bgra_to_hsv, bgra_to_luma, hue_in_range, roi_row_luma_profile};
+use crate::color::{bgra_pixel_at, bgra_to_hsv, bgr_to_luma, hue_in_range, roi_row_luma_profile};
 use crate::profile::{HueRange, RoiId, VisionProfile};
 use crate::viewport::ViewportMapper;
 use crate::{HudAnchors, PixelRect};
@@ -56,7 +56,8 @@ impl RegionSampleStats {
 struct SampleCriteria {
     dark_luma_min: u8,
     dark_luma_max: u8,
-    dark_max_sat: f32,
+    /// Maximum HSV saturation expressed in integer percent (`0..=100`).
+    dark_max_sat_pct: u32,
     bright_luma_min: u8,
 }
 
@@ -71,50 +72,81 @@ fn sample_dark_and_bright(
     if clamped.is_empty() {
         return RegionSampleStats::default();
     }
-    let sx = step_x.max(1);
-    let sy = step_y.max(1);
+    let sx = step_x.max(1) as usize;
+    let sy = step_y.max(1) as usize;
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+    let x_start = clamped.x as usize;
+    let x_end = clamped.right() as usize;
+    let y_start = clamped.y as usize;
+    let y_end = clamped.bottom() as usize;
+    let min_l = criteria.dark_luma_min;
+    let max_l = criteria.dark_luma_max;
+    let max_sat_pct = criteria.dark_max_sat_pct;
+    let bright_min = criteria.bright_luma_min;
+
     let mut stats = RegionSampleStats::default();
-    let mut y = clamped.y;
-    while y < clamped.bottom() {
-        let mut x = clamped.x;
-        while x < clamped.right() {
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
-                let luma = bgra_to_luma(px);
-                let hsv = bgra_to_hsv(px);
-                stats.total = stats.total.saturating_add(1);
-                stats.luma_sum = stats.luma_sum.saturating_add(u64::from(luma));
-                if luma >= criteria.dark_luma_min
-                    && luma <= criteria.dark_luma_max
-                    && hsv.s <= criteria.dark_max_sat
-                {
-                    stats.dark = stats.dark.saturating_add(1);
+    let mut y = y_start;
+    while y < y_end {
+        let row_start = y * stride;
+        let row_end = row_start + stride;
+        if let Some(row) = pixels.get(row_start..row_end) {
+            let mut x = x_start;
+            while x < x_end {
+                let off = x * 4;
+                if off + 4 <= row.len() {
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let luma = ((299u32 * u32::from(r)
+                        + 587u32 * u32::from(g)
+                        + 114u32 * u32::from(b))
+                        / 1000) as u8;
+                    stats.total += 1;
+                    stats.luma_sum += u64::from(luma);
+                    if luma >= min_l && luma <= max_l {
+                        let max = r.max(g).max(b);
+                        let min = r.min(g).min(b);
+                        if max == 0 || u32::from(max - min) * 100 <= u32::from(max) * max_sat_pct {
+                            stats.dark += 1;
+                        }
+                    }
+                    if luma >= bright_min {
+                        stats.bright += 1;
+                    }
                 }
-                if luma >= criteria.bright_luma_min {
-                    stats.bright = stats.bright.saturating_add(1);
-                }
+                x += sx;
             }
-            x = x.saturating_add(sx);
         }
-        y = y.saturating_add(sy);
+        y += sy;
     }
     stats
 }
 
-fn sample_mean_luma_strided(frame: &FrameBuffer, rect: PixelRect, step_x: u32, step_y: u32) -> Option<f32> {
+fn sample_mean_luma_strided(
+    frame: &FrameBuffer,
+    rect: PixelRect,
+    step_x: u32,
+    step_y: u32,
+) -> Option<f32> {
     let clamped = rect.clamp_to(frame.width, frame.height);
     if clamped.is_empty() {
         return None;
     }
     let sx = step_x.max(1);
     let sy = step_y.max(1);
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
     let mut sum = 0u64;
     let mut count = 0u64;
     let mut y = clamped.y;
     while y < clamped.bottom() {
+        let row_base = (y as usize).saturating_mul(stride);
         let mut x = clamped.x;
         while x < clamped.right() {
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
-                sum = sum.saturating_add(u64::from(bgra_to_luma(px)));
+            let idx = row_base.saturating_add((x as usize).saturating_mul(4));
+            if let Some(px) = pixels.get(idx..idx + 4) {
+                sum = sum.saturating_add(u64::from(bgr_to_luma(px[0], px[1], px[2])));
                 count = count.saturating_add(1);
             }
             x = x.saturating_add(sx);
@@ -158,32 +190,52 @@ fn detect_topbar_anchor(
     }
 
     let min_dark = profile.thresholds.hygiene.topbar_min_dark_coverage;
-    let step_x = (search.width / 320).clamp(1, 4);
-    let mut row_dark_frac = Vec::with_capacity(search.height as usize);
-    let mut row_bright_frac = Vec::with_capacity(search.height as usize);
-    let mut row_luma_mean = Vec::with_capacity(search.height as usize);
+    let step_x = (search.width / 120).clamp(1, 10) as usize;
+    let step_y = (search.height / 16).clamp(1, 3);
+    let sampled_rows = (search.height.saturating_add(step_y - 1) / step_y) as usize;
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+    let x_start = search.x as usize;
+    let x_end = search.right() as usize;
 
-    for dy in 0..search.height {
-        let y = search.y.saturating_add(dy);
+    let mut row_dark_frac = Vec::with_capacity(sampled_rows);
+    let mut row_bright_frac = Vec::with_capacity(sampled_rows);
+    let mut row_luma_mean = Vec::with_capacity(sampled_rows);
+
+    for r in 0..sampled_rows {
+        let y = search.y.saturating_add((r as u32).saturating_mul(step_y)) as usize;
+        let row_start = y * stride;
         let mut total = 0u32;
         let mut dark = 0u32;
         let mut bright = 0u32;
         let mut luma_sum = 0u64;
-        let mut x = search.x;
-        while x < search.right() {
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
-                let luma = bgra_to_luma(px);
-                let hsv = bgra_to_hsv(px);
-                total = total.saturating_add(1);
-                luma_sum = luma_sum.saturating_add(u64::from(luma));
-                if luma <= 88 && hsv.s <= 0.28 {
-                    dark = dark.saturating_add(1);
+        if let Some(row) = pixels.get(row_start..row_start + stride) {
+            let mut x = x_start;
+            while x < x_end {
+                let off = x * 4;
+                if off + 4 <= row.len() {
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r_ch = row[off + 2];
+                    let luma = ((299u32 * u32::from(r_ch)
+                        + 587u32 * u32::from(g)
+                        + 114u32 * u32::from(b))
+                        / 1000) as u8;
+                    total += 1;
+                    luma_sum += u64::from(luma);
+                    if luma <= 88 {
+                        let max = r_ch.max(g).max(b);
+                        let min = r_ch.min(g).min(b);
+                        if max == 0 || u32::from(max - min) * 100 <= u32::from(max) * 28 {
+                            dark += 1;
+                        }
+                    }
+                    if luma >= 125 {
+                        bright += 1;
+                    }
                 }
-                if luma >= 125 {
-                    bright = bright.saturating_add(1);
-                }
+                x += step_x;
             }
-            x = x.saturating_add(step_x);
         }
         let denom = total.max(1) as f32;
         row_dark_frac.push(dark as f32 / denom);
@@ -197,56 +249,48 @@ fn detect_topbar_anchor(
         d >= min_dark || (d >= 0.25 && (d + b) >= 0.45)
     };
 
-    // Walk downward from the top edge allowing at most a 1-row seam tolerance.
-    let mut detected_h = 0usize;
+    let mut detected_samples = 0usize;
     let mut idx = 0usize;
     while idx < row_dark_frac.len() {
         if is_bar_row(idx) {
-            detected_h = idx + 1;
+            detected_samples = idx + 1;
             idx += 1;
-        } else if idx + 1 < row_dark_frac.len() && is_bar_row(idx + 1) && detected_h > 0 {
-            detected_h = idx + 2;
+        } else if idx + 1 < row_dark_frac.len() && is_bar_row(idx + 1) && detected_samples > 0 {
+            detected_samples = idx + 2;
             idx += 2;
         } else {
             break;
         }
     }
 
-    let min_expected_h = (nominal.height / 2).max(4) as usize;
-    if detected_h < min_expected_h {
+    let detected_h = ((detected_samples as u32).saturating_mul(step_y)).min(search.height);
+    let min_expected_h = (nominal.height / 2).max(4);
+    if detected_h < min_expected_h || detected_samples == 0 {
         return None;
     }
 
-    let dark_cov: f32 = row_dark_frac[..detected_h].iter().sum::<f32>() / detected_h as f32;
-    let bright_cov: f32 = row_bright_frac[..detected_h].iter().sum::<f32>() / detected_h as f32;
-    let bar_mean_luma: f32 = row_luma_mean[..detected_h].iter().sum::<f32>() / detected_h as f32;
+    let dark_cov: f32 =
+        row_dark_frac[..detected_samples].iter().sum::<f32>() / detected_samples as f32;
+    let bright_cov: f32 =
+        row_bright_frac[..detected_samples].iter().sum::<f32>() / detected_samples as f32;
+    let bar_mean_luma: f32 =
+        row_luma_mean[..detected_samples].iter().sum::<f32>() / detected_samples as f32;
 
     if dark_cov < min_dark {
         return None;
     }
 
-    // Measure bottom-edge luminance contrast against a narrow strip right below the topbar.
-    let strip_h = (6.0 * scale).round().clamp(4.0, 8.0) as u32;
+    // Measure bottom-edge luminance contrast against a compact strip right below the topbar.
+    let strip_h = (6.0 * scale).round().clamp(4.0, 6.0) as u32;
     let below_strip = PixelRect {
-        x: search.x.saturating_add(search.width / 4),
-        y: search.y.saturating_add(detected_h as u32),
-        width: (search.width / 2).max(4),
+        x: search.x.saturating_add(search.width / 3),
+        y: search.y.saturating_add(detected_h),
+        width: (search.width / 3).clamp(4, 24),
         height: strip_h,
     }
     .clamp_to(frame.width, frame.height);
 
-    let below_profile = if below_strip.width <= 480 {
-        roi_row_luma_profile(frame, below_strip)
-    } else {
-        let narrow = PixelRect {
-            x: below_strip.x,
-            y: below_strip.y,
-            width: 320,
-            height: below_strip.height,
-        }
-        .clamp_to(frame.width, frame.height);
-        roi_row_luma_profile(frame, narrow)
-    };
+    let below_profile = roi_row_luma_profile(frame, below_strip);
     let vertical_contrast = if below_profile.is_empty() {
         0.0
     } else {
@@ -266,7 +310,7 @@ fn detect_topbar_anchor(
             x: search.x,
             y: search.y,
             width: search.width,
-            height: detected_h as u32,
+            height: detected_h,
         }
         .clamp_to(frame.width, frame.height),
     )
@@ -366,47 +410,78 @@ fn detect_pollen_bar_anchor(
         min_deg: pt.wrap_hue_min_deg,
         max_deg: 360.0,
     };
-    let track_max_v = (pt.unfilled_max_value + 0.08).clamp(0.0, 1.0);
-    let track_max_s = (pt.unfilled_max_saturation + 0.08).clamp(0.0, 1.0);
+    let track_max_v_u8 = ((pt.unfilled_max_value + 0.08).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let track_max_sat_pct = ((pt.unfilled_max_saturation + 0.08).clamp(0.0, 1.0) * 100.0).round() as u32;
+    let warm_min_v_u8 = (pt.min_value.clamp(0.0, 1.0) * 255.0).floor() as u8;
+    let warm_min_sat_pct = (pt.min_saturation.clamp(0.0, 1.0) * 100.0).floor() as u32;
 
-    let step_x = if search.width > 360 { 2u32 } else { 1u32 };
+    let step_x = (search.width / 80).clamp(1, 5);
+    let step_y = (search.height / 22).clamp(1, 3);
     let cols = (search.width.saturating_add(step_x - 1) / step_x) as usize;
-    let rows = search.height as usize;
+    let rows = (search.height.saturating_add(step_y - 1) / step_y) as usize;
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+    let fast_warm_sector = pt.hue_min_deg <= 0.0 && pt.hue_max_deg >= 60.0;
 
     // 0 = background, 1 = dark track, 2 = warm fill, 3 = white label
     let mut grid = vec![0u8; rows.saturating_mul(cols)];
     let mut row_flags = vec![false; rows];
-    let min_row_bar_cols = ((nominal_anchor.width as f32 / step_x as f32) * 0.42).max(2.0) as usize;
+    let min_row_bar_cols =
+        ((nominal_anchor.width as f32 / step_x as f32) * 0.42).max(2.0) as usize;
 
     for (dy, row_flag) in row_flags.iter_mut().enumerate() {
-        let y = search.y.saturating_add(dy as u32);
+        let y = search.y.saturating_add((dy as u32).saturating_mul(step_y)) as usize;
+        let row_start = y * stride;
         let mut bar_hits = 0usize;
         let mut white_hits = 0usize;
         let row_offset = dy * cols;
-        for col in 0..cols {
-            let x = search.x.saturating_add((col as u32).saturating_mul(step_x));
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
-                let hsv = bgra_to_hsv(px);
-                let luma = bgra_to_luma(px);
-                let is_warm = (hue_in_range(hsv.h, primary_hue) || hue_in_range(hsv.h, wrap_hue))
-                    && hsv.s >= pt.min_saturation
-                    && hsv.v >= pt.min_value;
-                let is_dark = hsv.v <= track_max_v && hsv.s <= track_max_s;
-                let is_white = luma >= 170 && hsv.s <= 0.22;
+        if let Some(row) = pixels.get(row_start..row_start + stride) {
+            for col in 0..cols {
+                let x = (search.x as usize) + col * (step_x as usize);
+                let off = x * 4;
+                if off + 4 <= row.len() {
+                    let b = row[off];
+                    let g = row[off + 1];
+                    let r = row[off + 2];
+                    let max = r.max(g).max(b);
+                    let min = r.min(g).min(b);
+                    let delta = max - min;
 
-                if is_warm {
-                    grid[row_offset + col] = 2;
-                    bar_hits += 1;
-                } else if is_dark {
-                    grid[row_offset + col] = 1;
-                    bar_hits += 1;
-                } else if is_white {
-                    grid[row_offset + col] = 3;
-                    white_hits += 1;
+                    if max <= track_max_v_u8
+                        && (max == 0
+                            || u32::from(delta) * 100 <= u32::from(max) * track_max_sat_pct)
+                    {
+                        grid[row_offset + col] = 1;
+                        bar_hits += 1;
+                    } else if r > b
+                        && max >= warm_min_v_u8
+                        && u32::from(delta) * 100 >= u32::from(max) * warm_min_sat_pct
+                    {
+                        let is_warm = if fast_warm_sector && r >= g && g >= b {
+                            true
+                        } else {
+                            let hsv = bgra_to_hsv([b, g, r, row[off + 3]]);
+                            (hue_in_range(hsv.h, primary_hue) || hue_in_range(hsv.h, wrap_hue))
+                                && hsv.s >= pt.min_saturation
+                                && hsv.v >= pt.min_value
+                        };
+                        if is_warm {
+                            grid[row_offset + col] = 2;
+                            bar_hits += 1;
+                        }
+                    } else if min >= 150 && u32::from(delta) * 100 <= u32::from(max) * 22 {
+                        let luma = ((299u32 * u32::from(r)
+                            + 587u32 * u32::from(g)
+                            + 114u32 * u32::from(b))
+                            / 1000) as u8;
+                        if luma >= 170 {
+                            grid[row_offset + col] = 3;
+                            white_hits += 1;
+                        }
+                    }
                 }
             }
         }
-        // White centered text sits inside a bar row; count it only when genuine bar pixels exist.
         let effective_hits = if bar_hits > 0 {
             bar_hits + white_hits.min(bar_hits)
         } else {
@@ -416,7 +491,9 @@ fn detect_pollen_bar_anchor(
     }
 
     let (y_start, y_end) = longest_true_run(&row_flags)?;
-    let det_h = (y_end - y_start) as u32;
+    let det_h = ((y_end - y_start) as u32)
+        .saturating_mul(step_y)
+        .min(search.height);
     let min_h = ((nominal_anchor.height as f32) * 0.40).round().max(4.0) as u32;
     let max_h = ((nominal_anchor.height as f32) * 1.45).round() as u32;
     if det_h < min_h || det_h > max_h {
@@ -424,7 +501,8 @@ fn detect_pollen_bar_anchor(
     }
 
     let mut col_flags = vec![false; cols];
-    let min_col_hits = ((det_h as f32) * 0.45).ceil().max(2.0) as usize;
+    let active_rows = y_end - y_start;
+    let min_col_hits = ((active_rows as f32) * 0.45).ceil().max(2.0) as usize;
     for (col, col_flag) in col_flags.iter_mut().enumerate() {
         let mut bar_hits = 0usize;
         let mut white_hits = 0usize;
@@ -456,7 +534,7 @@ fn detect_pollen_bar_anchor(
 
     let cand = PixelRect {
         x: det_x,
-        y: search.y.saturating_add(y_start as u32),
+        y: search.y.saturating_add((y_start as u32).saturating_mul(step_y)),
         width: det_w,
         height: det_h,
     }
@@ -484,24 +562,32 @@ fn detect_pollen_bar_anchor(
     let dark_frac = dark_count as f32 / denom;
     let white_frac = white_count as f32 / denom;
 
-    let cand_mean = sample_mean_luma_strided(frame, cand, 2, 2).unwrap_or(0.0);
-    let below_ring = PixelRect {
-        x: cand.x,
-        y: cand.bottom().saturating_add(2),
-        width: cand.width,
-        height: 4,
-    }
-    .clamp_to(frame.width, frame.height);
-    let ext_contrast = sample_mean_luma_strided(frame, below_ring, 2, 1)
-        .map_or(0.0, |ext| (ext - cand_mean).abs());
-
-    let has_structure = warm_frac >= 0.01
+    let has_structure = if warm_frac >= 0.01
         || ((0.005..=0.45).contains(&white_frac) && dark_frac >= 0.30)
-        || (ext_contrast >= 12.0 && dark_frac >= 0.35);
+    {
+        true
+    } else if dark_frac >= 0.35 {
+        let cand_mean = sample_mean_luma_strided(frame, cand, 6, 4).unwrap_or(0.0);
+        let below_ring = PixelRect {
+            x: cand.x,
+            y: cand.bottom().saturating_add(2),
+            width: cand.width,
+            height: 4,
+        }
+        .clamp_to(frame.width, frame.height);
+        let ext_contrast = sample_mean_luma_strided(frame, below_ring, 6, 2)
+            .map_or(0.0, |ext| (ext - cand_mean).abs());
+        ext_contrast >= 12.0
+    } else {
+        false
+    };
+
     if !has_structure {
         return None;
     }
 
+    // Confirm valid frame pixel accessibility on candidate anchor corner.
+    let _ = bgra_pixel_at(frame, cand.x, cand.y)?;
     Some(cand)
 }
 
@@ -517,7 +603,8 @@ fn detect_quest_panel_anchor(
         return None;
     }
 
-    let step = (rect.width.min(rect.height) / 64).clamp(1, 4);
+    let step_x = (rect.width / 20).clamp(1, 24);
+    let step_y = (rect.height / 28).clamp(1, 17);
     let half_h = rect.height / 2;
     let upper = PixelRect {
         x: rect.x,
@@ -535,15 +622,15 @@ fn detect_quest_panel_anchor(
     let quest_criteria = SampleCriteria {
         dark_luma_min: 16,
         dark_luma_max: 100,
-        dark_max_sat: 0.48,
+        dark_max_sat_pct: 48,
         bright_luma_min: 140,
     };
-    let upper_stats = sample_dark_and_bright(frame, upper, step, step, quest_criteria);
-    let lower_stats = sample_dark_and_bright(frame, lower, step, step, quest_criteria);
-
-    // Require BOTH upper and lower halves to carry dark quest-panel pixels so a ChatOverlay
-    // covering only the upper ~40% of the QuestPanel ROI never false-triggers quest_panel.
-    if upper_stats.dark_frac() < 0.35 || lower_stats.dark_frac() < 0.35 {
+    let upper_stats = sample_dark_and_bright(frame, upper, step_x, step_y, quest_criteria);
+    if upper_stats.dark_frac() < 0.35 {
+        return None;
+    }
+    let lower_stats = sample_dark_and_bright(frame, lower, step_x, step_y, quest_criteria);
+    if lower_stats.dark_frac() < 0.35 {
         return None;
     }
 
@@ -556,6 +643,11 @@ fn detect_quest_panel_anchor(
         return None;
     }
 
+    let has_text = (0.005..=0.45).contains(&bright_frac);
+    if has_text {
+        return Some(rect);
+    }
+
     let ext_right = PixelRect {
         x: rect.right().saturating_add(2),
         y: rect.y,
@@ -563,15 +655,14 @@ fn detect_quest_panel_anchor(
         height: rect.height,
     }
     .clamp_to(frame.width, frame.height);
-    let edge_contrast = sample_mean_luma_strided(frame, ext_right, 2, step)
+    let edge_contrast = sample_mean_luma_strided(frame, ext_right, 4, step_y)
         .map_or(0.0, |ext| (ext - panel_mean).abs());
 
-    let has_text = (0.005..=0.45).contains(&bright_frac);
-    if !(has_text || edge_contrast >= 12.0) {
-        return None;
+    if edge_contrast >= 12.0 {
+        Some(rect)
+    } else {
+        None
     }
-
-    Some(rect)
 }
 
 fn detect_overlay_open(
@@ -588,11 +679,13 @@ fn detect_overlay_open(
     let overlay_criteria = SampleCriteria {
         dark_luma_min: 14,
         dark_luma_max: 92,
-        dark_max_sat: 0.25,
+        dark_max_sat_pct: 25,
         bright_luma_min: 135,
     };
-    let step = (clamped.width.min(clamped.height) / 64).clamp(1, 3);
-    let stats = sample_dark_and_bright(frame, clamped, step, step, overlay_criteria);
+    let step_x = (clamped.width / 20).clamp(1, 20);
+    // Keep vertical step odd and <= 5 px so 6 px Roblox chat/leaderboard text rows never alias.
+    let step_y = (clamped.height / 48).clamp(1, 5);
+    let stats = sample_dark_and_bright(frame, clamped, step_x, step_y, overlay_criteria);
     if stats.dark_frac() < min_coverage {
         return false;
     }
@@ -607,7 +700,7 @@ fn detect_overlay_open(
         width: clamped.width,
         height: (clamped.height / 10).max(4),
     };
-    let top_stats = sample_dark_and_bright(frame, top_band, step, 1, overlay_criteria);
+    let top_stats = sample_dark_and_bright(frame, top_band, step_x, 2, overlay_criteria);
     if top_stats.dark_frac() < edge_cov_min {
         return false;
     }
@@ -628,14 +721,17 @@ fn detect_overlay_open(
             height: clamped.height,
         }
     };
-    let side_stats = sample_dark_and_bright(frame, side_band, 1, step, overlay_criteria);
+    let side_stats = sample_dark_and_bright(frame, side_band, 2, step_y, overlay_criteria);
     if side_stats.dark_frac() < edge_cov_min {
         return false;
     }
 
     // Require non-uniform overlay structure (light text rows or exterior border contrast)
     // so uniform dark loading screens or dark night skies never false-trigger (T-02-13).
-    let has_text = (0.004..=0.45).contains(&stats.bright_frac());
+    if (0.004..=0.45).contains(&stats.bright_frac()) {
+        return true;
+    }
+
     let ext_strip = if is_left_aligned {
         PixelRect {
             x: clamped.right().saturating_add(2),
@@ -652,10 +748,10 @@ fn detect_overlay_open(
         }
     }
     .clamp_to(frame.width, frame.height);
-    let edge_contrast = sample_mean_luma_strided(frame, ext_strip, 2, step)
+    let edge_contrast = sample_mean_luma_strided(frame, ext_strip, 4, step_y)
         .map_or(0.0, |ext| (ext - stats.mean_luma()).abs());
 
-    has_text || edge_contrast >= 12.0
+    edge_contrast >= 12.0
 }
 
 /// Locates primary BSS/Roblox HUD anchors (`topbar`, `pollen_bar`, `quest_panel`) and detects
@@ -736,10 +832,17 @@ mod tests {
     use crate::profile::{RoiId, VisionProfile};
 
     fn make_solid_frame(width: u32, height: u32, dpi_scale: f32, bgra: [u8; 4]) -> FrameBuffer {
-        let pixel_count = (width as usize) * (height as usize);
-        let mut pixels = Vec::with_capacity(pixel_count * 4);
-        for _ in 0..pixel_count {
-            pixels.extend_from_slice(&bgra);
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let mut pixels = vec![0u8; byte_len];
+        let mut tile = [0u8; 4096];
+        for chunk in tile.as_chunks_mut::<4>().0 {
+            *chunk = bgra;
+        }
+        let mut offset = 0usize;
+        while offset < byte_len {
+            let take = (byte_len - offset).min(tile.len());
+            pixels[offset..offset + take].copy_from_slice(&tile[..take]);
+            offset += take;
         }
         FrameBuffer {
             width,
@@ -761,7 +864,6 @@ mod tests {
     }
 
     fn draw_topbar(frame: &mut FrameBuffer, rect: PixelRect) {
-        // Dark translucent Roblox topbar chrome + crisp white Roblox/menu icons on the left.
         fill_rect(frame, rect, [32, 30, 28, 255]);
         let icon_size = (rect.height / 2).max(6);
         let icon_y = rect.y + (rect.height.saturating_sub(icon_size)) / 2;
@@ -781,7 +883,6 @@ mod tests {
     }
 
     fn draw_pollen_bar(frame: &mut FrameBuffer, rect: PixelRect, fill_pct: f32) {
-        // Outer dark border + track
         fill_rect(frame, rect, [24, 24, 28, 255]);
         let inset_x = (rect.width / 40).max(2);
         let inset_y = (rect.height / 8).max(2);
@@ -802,11 +903,9 @@ mod tests {
                     width: fill_w.min(inner.width),
                     height: inner.height,
                 },
-                // Warm amber-yellow BSS pollen in BGRA (B=32, G=190, R=248)
                 [32, 190, 248, 255],
             );
         }
-        // Small centered white numeric label band
         let text_w = (inner.width / 6).max(16);
         let text_h = (inner.height / 3).max(4);
         fill_rect(
@@ -822,7 +921,6 @@ mod tests {
     }
 
     fn draw_quest_panel(frame: &mut FrameBuffer, rect: PixelRect) {
-        // Warm charcoal BSS quest log panel with light objective lines.
         fill_rect(frame, rect, [42, 46, 54, 255]);
         let line_h = 8u32;
         let mut y = rect.y + 18;
@@ -842,7 +940,6 @@ mod tests {
     }
 
     fn draw_dark_overlay_with_text(frame: &mut FrameBuffer, rect: PixelRect) {
-        // Translucent dark Roblox chat / leaderboard overlay + bright text rows.
         fill_rect(frame, rect, [34, 34, 38, 255]);
         let mut y = rect.y + 12;
         while y + 8 < rect.bottom() {
@@ -871,7 +968,6 @@ mod tests {
             (2560, 1440, 1.5),
             (1280, 720, 1.0),
         ];
-        // Bright daytime sky (BGRA) vs dark nighttime sky (BGRA)
         let skies = [
             ("day", [235u8, 195, 130, 255]),
             ("night", [68u8, 34, 24, 255]),
@@ -986,21 +1082,18 @@ mod tests {
         let chat_roi = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::ChatOverlay);
         let lb_roi = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::LeaderboardOverlay);
 
-        // Chat only
         let mut chat_frame = base_hud();
         draw_dark_overlay_with_text(&mut chat_frame, chat_roi);
         let res_chat = detect_hud_anchors_and_hygiene(&chat_frame, &profile, &mapper);
         assert!(res_chat.chat_open);
         assert!(!res_chat.leaderboard_open);
 
-        // Leaderboard only
         let mut lb_frame = base_hud();
         draw_dark_overlay_with_text(&mut lb_frame, lb_roi);
         let res_lb = detect_hud_anchors_and_hygiene(&lb_frame, &profile, &mapper);
         assert!(!res_lb.chat_open);
         assert!(res_lb.leaderboard_open);
 
-        // Both open
         let mut both_frame = base_hud();
         draw_dark_overlay_with_text(&mut both_frame, chat_roi);
         draw_dark_overlay_with_text(&mut both_frame, lb_roi);
@@ -1008,7 +1101,6 @@ mod tests {
         assert!(res_both.chat_open);
         assert!(res_both.leaderboard_open);
 
-        // Opaque overlay occluding topbar and pollen bar -> hud_anchors_detected = false, reduced confidence
         let mut occluded = make_solid_frame(1920, 1080, 1.0, [225, 190, 130, 255]);
         draw_dark_overlay_with_text(&mut occluded, chat_roi);
         draw_dark_overlay_with_text(&mut occluded, lb_roi);
@@ -1049,7 +1141,6 @@ mod tests {
             assert_eq!(res.confidence, 0.0);
         }
 
-        // Minimal valid 1x1 frame must never panic or return false positives
         let tiny = make_solid_frame(1, 1, 1.0, [25, 25, 25, 255]);
         let res_tiny = detect_hud_anchors_and_hygiene(&tiny, &profile, &mapper);
         assert!(!res_tiny.hud_anchors_detected);

@@ -14,7 +14,8 @@ use prism_ports::FrameBuffer;
 
 use crate::ocr::{StubTextRecognizer, TextRecognizer};
 use crate::profile::VisionProfile;
-use crate::{GameFacts, VisionError, VisionPipeline};
+use crate::viewport::ViewportMapper;
+use crate::{GameFacts, SignalConfidences, VisionError, VisionPipeline, validate_frame_buffer};
 
 /// Stateless per-frame BSS perception pipeline backed by declarative [`VisionProfile`] geometry
 /// and sub-5 ms non-OCR core HUD detectors (`D-07`, `D-11`, `D-12`).
@@ -71,7 +72,57 @@ impl<R: TextRecognizer> DefaultVisionPipeline<R> {
 }
 
 impl<R: TextRecognizer> VisionPipeline for DefaultVisionPipeline<R> {
-    fn analyze(&mut self, _frame: &FrameBuffer) -> Result<GameFacts, VisionError> {
-        Ok(GameFacts::default())
+    fn analyze(&mut self, frame: &FrameBuffer) -> Result<GameFacts, VisionError> {
+        validate_frame_buffer(frame)?;
+
+        let mapper = ViewportMapper::new(&self.profile);
+
+        // Strictly non-OCR core HUD perception path (zero TextRecognizer calls, D-07, PROHIB-02).
+        let anchor_res = anchors::detect_hud_anchors_and_hygiene(frame, &self.profile, &mapper);
+        let pollen_res =
+            pollen::detect_pollen_fill(frame, &self.profile, &mapper, &anchor_res.anchors);
+        let prompt_res =
+            hive::detect_hive_prompt(frame, &self.profile, &mapper, &anchor_res.anchors);
+        let balloon_res =
+            hive::detect_hive_balloon(frame, &self.profile, &mapper, &anchor_res.anchors);
+
+        let mut confidences = SignalConfidences {
+            hud_anchors: anchor_res.confidence,
+            bag_fill: pollen_res.confidence,
+            hive_prompt: prompt_res.confidence,
+            hive_balloon: balloon_res.confidence,
+            haste_stacks: 0.0,
+            is_dead: 0.0,
+            disconnect: 0.0,
+        }
+        .clamped();
+
+        // Enforce anchor-loss confidence ceiling across all signals when primary anchors are
+        // absent or occluded (D-12).
+        if !anchor_res.hud_anchors_detected {
+            let ceiling = self.profile.anchor_loss_confidence_scale.clamp(0.0, 1.0);
+            confidences.hud_anchors = confidences.hud_anchors.min(ceiling);
+            confidences.bag_fill = confidences.bag_fill.min(ceiling);
+            confidences.hive_prompt = confidences.hive_prompt.min(ceiling);
+            confidences.hive_balloon = confidences.hive_balloon.min(ceiling);
+        }
+
+        Ok(GameFacts {
+            bag_fill_pct: pollen_res.bag_fill_pct,
+            is_converting: false,
+            hive_slot: None,
+            is_disconnected: false,
+            is_dead: false,
+            haste_stacks: 0,
+            frame_timestamp_ms: frame.captured_at_ms,
+            disconnect_reason: None,
+            hive_prompt: prompt_res.prompt,
+            hive_balloon_present: balloon_res.present,
+            hud_anchors_detected: anchor_res.hud_anchors_detected,
+            hud_anchors: anchor_res.anchors,
+            chat_open: anchor_res.chat_open,
+            leaderboard_open: anchor_res.leaderboard_open,
+            confidences,
+        })
     }
 }

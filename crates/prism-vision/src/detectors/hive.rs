@@ -1,12 +1,12 @@
 //! Scale-invariant `16x16` `[E]` keycap NCC + accent-hue [`HivePromptKind`] classifier and
 //! contiguous HSV-cluster hive balloon detector with zero OCR (`D-07`, `D-09`, `D-10`, `T-02-13`).
 
+use image::GrayImage;
 use image::imageops::{FilterType, resize};
-use image::{GrayImage, Luma};
 use imageproc::template_matching::{MatchTemplateMethod, match_template};
 use prism_ports::FrameBuffer;
 
-use crate::color::{bgra_pixel_at, bgra_to_hsv, bgra_to_luma, hue_in_range};
+use crate::color::{bgr_to_hsv, hue_in_range};
 use crate::profile::{HueRange, RoiId, VisionProfile};
 use crate::viewport::ViewportMapper;
 use crate::{HivePromptKind, HudAnchors, PixelRect};
@@ -67,12 +67,16 @@ fn patch_zncc_16x16(
         return 0.0;
     }
 
+    let raw = img.as_raw();
+    let img_w = img.width() as usize;
     let mut sum = 0.0f32;
     let mut patch = [0.0f32; 256];
-    for dy in 0..KEYCAP_TEMPLATE_DIM {
-        for dx in 0..KEYCAP_TEMPLATE_DIM {
-            let v = f32::from(img.get_pixel(ox + dx, oy + dy).0[0]);
-            patch[(dy as usize) * 16 + (dx as usize)] = v;
+    for dy in 0..16usize {
+        let row_start = (oy as usize + dy) * img_w + (ox as usize);
+        let p_off = dy * 16;
+        for dx in 0..16usize {
+            let v = f32::from(raw[row_start + dx]);
+            patch[p_off + dx] = v;
             sum += v;
         }
     }
@@ -107,15 +111,35 @@ fn best_keycap_ncc_on_crop(
     if crop.width() < KEYCAP_TEMPLATE_DIM || crop.height() < KEYCAP_TEMPLATE_DIM {
         return 0.0;
     }
-    let response = match_template(crop, template_img, MatchTemplateMethod::CrossCorrelationNormalized);
-    let mut best = 0.0f32;
+    let response = match_template(
+        crop,
+        template_img,
+        MatchTemplateMethod::CrossCorrelationNormalized,
+    );
+
+    // Check only the top local CCN candidates with true zero-mean ZNCC to avoid per-pixel overhead
+    // while rejecting uncentered-NCC false positives on uniform bright boxes (T-02-13).
+    let mut candidates = [(0.0f32, 0u32, 0u32); 6];
     for (ox, oy, px) in response.enumerate_pixels() {
         let ccn = px.0[0];
         if !ccn.is_finite() || ccn < min_ccn_gate {
             continue;
         }
-        // Verify with zero-mean ZNCC so uniform bright boxes without 'E' strokes are rejected
-        // (imageproc CrossCorrelationNormalized is uncentered, T-02-13).
+        if ccn > candidates[5].0 {
+            candidates[5] = (ccn, ox, oy);
+            let mut k = 5usize;
+            while k > 0 && candidates[k].0 > candidates[k - 1].0 {
+                candidates.swap(k, k - 1);
+                k -= 1;
+            }
+        }
+    }
+
+    let mut best = 0.0f32;
+    for &(ccn, ox, oy) in &candidates {
+        if ccn < min_ccn_gate {
+            break;
+        }
         let zncc = patch_zncc_16x16(crop, ox, oy, template_centered, template_norm);
         let combined = ccn.min(zncc).clamp(-1.0, 1.0);
         if combined > best {
@@ -142,17 +166,37 @@ fn evaluate_keycap_ncc(frame: &FrameBuffer, roi: PixelRect, min_ncc: f32) -> f32
         return 0.0;
     }
 
-    let mut gray = GrayImage::new(search_rect.width, search_rect.height);
+    // Integer-stride downsample into a compact GrayImage (height ~20..39 px) via raw Vec<u8>
+    // so 720p keeps full 1:1 stroke fidelity while 1080p..4K stay <= ~1,400 pixels (D-07).
+    let ds = (search_rect.height / 20).max(1);
+    let gw = (search_rect.width / ds).max(8);
+    let gh = (search_rect.height / ds).max(8);
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+
+    let mut raw_gray = vec![0u8; (gw as usize) * (gh as usize)];
     let mut min_luma = u8::MAX;
     let mut max_luma = u8::MIN;
-    for dy in 0..search_rect.height {
-        let sy = search_rect.y.saturating_add(dy);
-        for dx in 0..search_rect.width {
-            let sx = search_rect.x.saturating_add(dx);
-            let luma = bgra_pixel_at(frame, sx, sy).map_or(0, bgra_to_luma);
-            min_luma = min_luma.min(luma);
-            max_luma = max_luma.max(luma);
-            gray.put_pixel(dx, dy, Luma([luma]));
+    for dy in 0..gh {
+        let sy = search_rect.y.saturating_add(dy.saturating_mul(ds));
+        let row_start = (sy as usize).saturating_mul(stride);
+        let dst_row = (dy as usize) * (gw as usize);
+        if let Some(row) = pixels.get(row_start..row_start + stride) {
+            for dx in 0..gw {
+                let sx = search_rect.x.saturating_add(dx.saturating_mul(ds)) as usize;
+                let off = sx * 4;
+                let luma = if off + 4 <= row.len() {
+                    ((299u32 * u32::from(row[off + 2])
+                        + 587u32 * u32::from(row[off + 1])
+                        + 114u32 * u32::from(row[off]))
+                        / 1000) as u8
+                } else {
+                    0
+                };
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+                raw_gray[dst_row + (dx as usize)] = luma;
+            }
         }
     }
 
@@ -161,12 +205,15 @@ fn evaluate_keycap_ncc(frame: &FrameBuffer, roi: PixelRect, min_ncc: f32) -> f32
         return 0.0;
     }
 
-    let template_img = GrayImage::from_raw(
+    let Some(gray) = GrayImage::from_raw(gw, gh, raw_gray) else {
+        return 0.0;
+    };
+
+    let Some(template_img) = GrayImage::from_raw(
         KEYCAP_TEMPLATE_DIM,
         KEYCAP_TEMPLATE_DIM,
         KEYCAP_E_TEMPLATE_16X16.to_vec(),
-    );
-    let Some(template_img) = template_img else {
+    ) else {
         return 0.0;
     };
 
@@ -186,11 +233,11 @@ fn evaluate_keycap_ncc(frame: &FrameBuffer, roi: PixelRect, min_ncc: f32) -> f32
     let gate = (min_ncc * 0.85).clamp(0.25, 0.95);
 
     let mut best_score = 0.0f32;
-    // Check normalized target heights covering keycaps occupying ~58%..92% of prompt height.
-    for target_h in [18u32, 22u32, 26u32] {
-        let target_w = ((search_rect.width as f32) * (target_h as f32) / (search_rect.height as f32))
+    // Try nominal 22 px height first, exiting immediately once a strong keycap match is confirmed.
+    for target_h in [22u32, 18u32, 26u32] {
+        let target_w = ((gw as f32) * (target_h as f32) / (gh as f32))
             .round()
-            .clamp(KEYCAP_TEMPLATE_DIM as f32, 96.0) as u32;
+            .clamp(KEYCAP_TEMPLATE_DIM as f32, 80.0) as u32;
         let resized = resize(&gray, target_w, target_h, FilterType::Triangle);
 
         let direct = best_keycap_ncc_on_crop(
@@ -201,20 +248,24 @@ fn evaluate_keycap_ncc(frame: &FrameBuffer, roi: PixelRect, min_ncc: f32) -> f32
             gate,
         );
         best_score = best_score.max(direct);
+        if best_score >= min_ncc {
+            break;
+        }
 
-        if best_score < min_ncc {
-            let mut inverted = resized;
-            for px in inverted.pixels_mut() {
-                px.0[0] = 255u8.saturating_sub(px.0[0]);
-            }
-            let inv = best_keycap_ncc_on_crop(
-                &inverted,
-                &template_img,
-                &template_centered,
-                template_norm,
-                gate,
-            );
-            best_score = best_score.max(inv);
+        let mut inverted = resized;
+        for px in inverted.pixels_mut() {
+            px.0[0] = 255u8.saturating_sub(px.0[0]);
+        }
+        let inv = best_keycap_ncc_on_crop(
+            &inverted,
+            &template_img,
+            &template_centered,
+            template_norm,
+            gate,
+        );
+        best_score = best_score.max(inv);
+        if best_score >= min_ncc {
+            break;
         }
     }
 
@@ -237,16 +288,9 @@ pub fn detect_hive_prompt(
     }
 
     let ht = &profile.thresholds.hive;
-    let keycap_ncc = evaluate_keycap_ncc(frame, roi, ht.prompt_keycap_min_ncc);
-    if keycap_ncc < ht.prompt_keycap_min_ncc {
-        return HivePromptDetection {
-            prompt: HivePromptKind::None,
-            confidence: 0.0,
-            keycap_ncc,
-        };
-    }
 
-    // Stage B: classify banner accent hue to the right of the [E] keycap (25%..95% of ROI width).
+    // Fast accent pre-check on the banner region to the right of the [E] keycap (25%..95% width).
+    // Skipping NCC when no green/amber banner accent exists keeps non-prompt frames < 0.02 ms (D-07).
     let banner_x = roi.x.saturating_add(roi.width / 4);
     let banner_right = roi.x.saturating_add((roi.width.saturating_mul(95)) / 100);
     let banner = PixelRect {
@@ -257,11 +301,7 @@ pub fn detect_hive_prompt(
     }
     .clamp_to(frame.width, frame.height);
     if banner.is_empty() {
-        return HivePromptDetection {
-            prompt: HivePromptKind::None,
-            confidence: 0.0,
-            keycap_ncc,
-        };
+        return HivePromptDetection::default();
     }
 
     let claim_range = HueRange {
@@ -273,28 +313,39 @@ pub fn detect_hive_prompt(
         max_deg: ht.honey_hue_max_deg,
     };
 
-    let step = (banner.height / 24).clamp(1, 3);
+    let step_x = (banner.width / 24).clamp(1, 8);
+    let step_y = (banner.height / 10).clamp(1, 6);
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+
     let mut total = 0u32;
     let mut claim_hits = 0u32;
     let mut honey_hits = 0u32;
     let mut y = banner.y;
     while y < banner.bottom() {
+        let row_base = (y as usize).saturating_mul(stride);
         let mut x = banner.x;
         while x < banner.right() {
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
+            let idx = row_base.saturating_add((x as usize).saturating_mul(4));
+            if let Some(px) = pixels.get(idx..idx + 4) {
                 total = total.saturating_add(1);
-                let hsv = bgra_to_hsv(px);
-                if hsv.s >= 0.30 && hsv.v >= 0.25 {
-                    if hue_in_range(hsv.h, claim_range) {
-                        claim_hits = claim_hits.saturating_add(1);
-                    } else if hue_in_range(hsv.h, honey_range) {
-                        honey_hits = honey_hits.saturating_add(1);
+                let (b, g, r) = (px[0], px[1], px[2]);
+                let max = r.max(g).max(b);
+                let min = r.min(g).min(b);
+                if max >= 64 && u32::from(max - min) * 100 >= u32::from(max) * 30 {
+                    let hsv = bgr_to_hsv(b, g, r);
+                    if hsv.s >= 0.30 && hsv.v >= 0.25 {
+                        if hue_in_range(hsv.h, claim_range) {
+                            claim_hits = claim_hits.saturating_add(1);
+                        } else if hue_in_range(hsv.h, honey_range) {
+                            honey_hits = honey_hits.saturating_add(1);
+                        }
                     }
                 }
             }
-            x = x.saturating_add(step);
+            x = x.saturating_add(step_x);
         }
-        y = y.saturating_add(step);
+        y = y.saturating_add(step_y);
     }
 
     let denom = total.max(1) as f32;
@@ -303,6 +354,12 @@ pub fn detect_hive_prompt(
     let peak_accent = claim_ratio.max(honey_ratio);
 
     if peak_accent < 0.08 {
+        return HivePromptDetection::default();
+    }
+
+    // Stage A: verify scale-invariant 16x16 [E] keycap badge via imageproc NCC + ZNCC (T-02-13).
+    let keycap_ncc = evaluate_keycap_ncc(frame, roi, ht.prompt_keycap_min_ncc);
+    if keycap_ncc < ht.prompt_keycap_min_ncc {
         return HivePromptDetection {
             prompt: HivePromptKind::None,
             confidence: 0.0,
@@ -361,14 +418,9 @@ pub fn detect_hive_balloon(
         return HiveBalloonDetection::default();
     }
 
+    // Target ~48 cells along the longest axis so BFS stays <= ~1,400 cells across 720p..4K (D-07).
     let max_dim = roi.width.max(roi.height);
-    let stride = if max_dim <= 180 {
-        1u32
-    } else if max_dim <= 360 {
-        2u32
-    } else {
-        4u32
-    };
+    let stride = (max_dim / 48).max(1);
 
     let cols = (roi.width.saturating_add(stride - 1) / stride) as usize;
     let rows = (roi.height.saturating_add(stride - 1) / stride) as usize;
@@ -378,16 +430,32 @@ pub fn detect_hive_balloon(
     }
 
     let ht = &profile.thresholds.hive;
+    let min_v_u8 = (ht.balloon_min_value.clamp(0.0, 1.0) * 255.0).floor() as u8;
+    let min_sat_pct = (ht.balloon_min_saturation.clamp(0.0, 1.0) * 100.0).floor() as u32;
+    let row_stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+
     let mut mask = vec![false; total_cells];
     let mut candidate_cells = 0usize;
 
     for r in 0..rows {
         let y = roi.y.saturating_add((r as u32).saturating_mul(stride));
+        let row_base = (y as usize).saturating_mul(row_stride);
         let row_offset = r * cols;
         for c in 0..cols {
             let x = roi.x.saturating_add((c as u32).saturating_mul(stride));
-            if let Some(px) = bgra_pixel_at(frame, x, y) {
-                let hsv = bgra_to_hsv(px);
+            let idx = row_base.saturating_add((x as usize).saturating_mul(4));
+            if let Some(px) = pixels.get(idx..idx + 4) {
+                let (b, g, r_ch) = (px[0], px[1], px[2]);
+                let max = r_ch.max(g).max(b);
+                if max < min_v_u8 {
+                    continue;
+                }
+                let min = r_ch.min(g).min(b);
+                if u32::from(max - min) * 100 < u32::from(max) * min_sat_pct {
+                    continue;
+                }
+                let hsv = bgr_to_hsv(b, g, r_ch);
                 if hsv.s >= ht.balloon_min_saturation
                     && hsv.v >= ht.balloon_min_value
                     && is_balloon_canopy_hue(hsv.h)
@@ -411,7 +479,7 @@ pub fn detect_hive_balloon(
 
     // Iterative 4-connected BFS (zero recursion, bounded pre-allocated buffers, T-02-12).
     let mut visited = vec![false; total_cells];
-    let mut stack = Vec::with_capacity(candidate_cells.min(1024));
+    let mut stack = Vec::with_capacity(candidate_cells.min(512));
     let mut largest_cluster = 0usize;
 
     for r in 0..rows {
@@ -497,10 +565,17 @@ mod tests {
     use crate::profile::{RoiId, VisionProfile};
 
     fn make_solid_frame(width: u32, height: u32, dpi_scale: f32, bgra: [u8; 4]) -> FrameBuffer {
-        let pixel_count = (width as usize) * (height as usize);
-        let mut pixels = Vec::with_capacity(pixel_count * 4);
-        for _ in 0..pixel_count {
-            pixels.extend_from_slice(&bgra);
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let mut pixels = vec![0u8; byte_len];
+        let mut tile = [0u8; 4096];
+        for chunk in tile.as_chunks_mut::<4>().0 {
+            *chunk = bgra;
+        }
+        let mut offset = 0usize;
+        while offset < byte_len {
+            let take = (byte_len - offset).min(tile.len());
+            pixels[offset..offset + take].copy_from_slice(&tile[..take]);
+            offset += take;
         }
         FrameBuffer {
             width,
@@ -522,7 +597,6 @@ mod tests {
     }
 
     fn draw_keycap_e(frame: &mut FrameBuffer, rect: PixelRect) {
-        // Draws a scaled crisp [E] keycap badge (dark border, bright face, dark capital 'E').
         fill_rect(frame, rect, [28, 28, 32, 255]);
         let bw = (rect.width / 16).max(1);
         let bh = (rect.height / 16).max(1);
@@ -543,7 +617,6 @@ mod tests {
         let sh = |v: u32| ((v * rect.height) / 16).max(1);
 
         let stroke = [24, 24, 28, 255];
-        // Vertical spine of 'E'
         fill_rect(
             frame,
             PixelRect {
@@ -554,7 +627,6 @@ mod tests {
             },
             stroke,
         );
-        // Top bar
         fill_rect(
             frame,
             PixelRect {
@@ -565,7 +637,6 @@ mod tests {
             },
             stroke,
         );
-        // Middle bar
         fill_rect(
             frame,
             PixelRect {
@@ -576,7 +647,6 @@ mod tests {
             },
             stroke,
         );
-        // Bottom bar
         fill_rect(
             frame,
             PixelRect {
@@ -629,7 +699,6 @@ mod tests {
             ("night", [68u8, 34, 24, 255]),
         ];
 
-        // Green/teal Claim Hive banner (hue ~ 135 deg) & Amber/gold Make Honey banner (hue ~ 40 deg)
         let claim_bgra = [85u8, 215, 60, 255];
         let honey_bgra = [28u8, 175, 245, 255];
 
@@ -671,7 +740,6 @@ mod tests {
             }
         }
 
-        // Negative 1: Green or amber scenery WITHOUT [E] keycap badge -> None
         let mut green_scenery = make_solid_frame(1920, 1080, 1.0, [230, 190, 130, 255]);
         let prompt_roi = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::HivePrompt);
         draw_hive_prompt(&mut green_scenery, prompt_roi, Some(claim_bgra), false);
@@ -680,7 +748,6 @@ mod tests {
             HivePromptKind::None
         );
 
-        // Negative 2: [E] keycap badge WITHOUT valid green/amber accent banner (neutral blue sky) -> None
         let mut keycap_only = make_solid_frame(1920, 1080, 1.0, [230, 190, 130, 255]);
         draw_hive_prompt(&mut keycap_only, prompt_roi, None, true);
         assert_eq!(
@@ -688,7 +755,6 @@ mod tests {
             HivePromptKind::None
         );
 
-        // Negative 3: Blank/uniform frames & 1x1 frame -> None
         for bgra in [[0, 0, 0, 255], [240, 240, 240, 255]] {
             let blank = make_solid_frame(1920, 1080, 1.0, bgra);
             let res = detect_hive_prompt(&blank, &profile, &mapper, &HudAnchors::default());
@@ -707,7 +773,6 @@ mod tests {
         let profile = VisionProfile::embedded_default().unwrap();
         let mapper = ViewportMapper::new(&profile);
 
-        // Buoyant Bee vibrant pink/magenta canopy cluster under day & night skies
         let canopy_colors = [
             ("pink", [185u8, 40, 245, 255]),
             ("cyan", [245u8, 220, 30, 255]),
@@ -752,7 +817,6 @@ mod tests {
             }
         }
 
-        // Negative 1: Scattered isolated single-pixel sparkles (no contiguous cluster) -> present = false
         let mut sparkles = make_solid_frame(1920, 1080, 1.0, [68, 34, 24, 255]);
         let roi = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::HiveBalloon);
         let mut y = roi.y + 4;
@@ -780,7 +844,6 @@ mod tests {
             "scattered sparkles must not trigger hive_balloon_present, got {res_sparkles:?}"
         );
 
-        // Negative 2: Blank dark/day sky & 1x1 frame -> present = false
         let blank_night = make_solid_frame(1920, 1080, 1.0, [68, 34, 24, 255]);
         let res_blank =
             detect_hive_balloon(&blank_night, &profile, &mapper, &HudAnchors::default());
