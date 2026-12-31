@@ -1,5 +1,16 @@
 //! Pure OS-agnostic perception types, frame validation, and vision pipeline traits.
 
+pub mod color;
+pub mod profile;
+pub mod viewport;
+
+pub use color::Hsv;
+pub use profile::{
+    AnchorKind, HueRange, MAX_VISION_TOML_BYTES, NormalizedRoi, RoiId,
+    VISION_PROFILE_SCHEMA_VERSION, VisionProfile,
+};
+pub use viewport::ViewportMapper;
+
 use prism_ports::FrameBuffer;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
