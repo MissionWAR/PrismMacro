@@ -1,8 +1,8 @@
 ---
 phase: 01-workspace-foundation-external-safety-boundary-offline-test-h
-verified: 2026-12-31T15:20:00Z
-status: gaps_found
-score: 13/14 must-haves verified
+verified: 2026-12-31T15:33:00Z
+status: passed
+score: 14/14 must-haves verified
 covered_files:
   - .cargo/config.toml
   - .gitattributes
@@ -117,34 +117,25 @@ covered_files:
   - tsconfig.node.json
   - vite.config.ts
   - vitest.config.ts
-covered_digest: "v5:sha256:a7a4c2613f2381e7c9cfdd456cfe167b304216202c5794106a29e2c47870495e"
+covered_digest: "v5:sha256:1f0566a0c343e43f1afd7d231a0ac5186ff371222d13ccc7ed75a275eaf769e0"
 behavior_unverified: 0
 overrides_applied: 0
 re_verification:
-  previous_status: human_needed
+  previous_status: gaps_found
   previous_score: 13/14
   gaps_closed:
-    - "Native Windows WebView2 visual & interactive --dry-run spot-check (Truth #14 — passed in 01-UAT.md)"
+    - "Native Windows WebView2 visual & interactive --dry-run spot-check (Truth #14 — passed in 01-UAT.md, commit 5ad7a96)"
+    - "cargo fmt --all -- --check import ordering regression in src-tauri/src/supervisor.rs:18-20 (Truth #13 — fixed in commit 5d68505)"
   gaps_remaining: []
-  regressions:
-    - "cargo fmt --check (and .github/workflows/ci.yml Check Rust formatting) fails on src-tauri/src/supervisor.rs:15-20 due to import ordering introduced in CR-02 commit 960d0db"
-gaps:
-  - truth: "[Plan 01-09 & 01-10] Tauri v2 host (src-tauri/) and dual-OS .github/workflows/ci.yml compile and pass all offline contract and formatting checks (cargo fmt --all -- --check)"
-    status: failed
-    reason: "cargo fmt --check (and cargo fmt --all -- --check run in .github/workflows/ci.yml:57) exits 1 on src-tauri/src/supervisor.rs:15-20 because `#[cfg(test)] use prism_sim_harness::{FaultKind, RecorderHandle, VirtualClock};` was placed above `use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention};` in CR-02 commit 960d0db."
-    artifacts:
-      - path: "src-tauri/src/supervisor.rs"
-        issue: "Lines 15-20 violate rustfmt import ordering (`cargo fmt --check` exits 1, breaking CI Check Rust formatting)"
-    missing:
-      - "Run `cargo fmt` (moving `use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention};` above `#[cfg(test)] use prism_sim_harness::{FaultKind, RecorderHandle, VirtualClock};` in `src-tauri/src/supervisor.rs`) and confirm `cargo fmt --all -- --check` exits 0"
+  regressions: []
 ---
 
 # Phase 01: Workspace Foundation, External Safety Boundary & Offline Test Harness Verification Report
 
 **Phase Goal:** Establish a strictly isolated Hexagonal Cargo workspace and Tauri v2 desktop shell where external-only safety boundaries, zero-stuck-key input control, 12-hour virtual-clock dry-runs, and headless UI/IPC contracts verify completely offline without launching Roblox.
-**Verified:** 2026-12-31T15:20:00Z
-**Status:** gaps_found
-**Re-verification:** Yes — refreshed after code-review fixes & completed UAT
+**Verified:** 2026-12-31T15:33:00Z
+**Status:** passed
+**Re-verification:** Yes — refreshed after code-review fixes, completed UAT, and `cargo fmt` gap closure (`5d68505`)
 
 > **Note on `ROADMAP.md` crate naming (`bss-*` → `prism-*`):** `ROADMAP.md` Success Criterion #1 uses the early `bss-core` / `bss-vision` working names, which were formally renamed to `prism-*` (`prism-core`, `prism-vision`, `prism-ports`, `prism-protocol`, `prism-plugins-api`, `prism-platform-win32`, `prism-sim-harness`, `prism-app`) by locked decision `D-01` in `01-CONTEXT.md`. All verification checks below evaluate the canonical `prism-*` workspace crates.
 
@@ -166,10 +157,10 @@ gaps:
 | 10 | **[Plan 01-06]** `prism-core::ConfigStore` enforces 3-tier `Override` > `portable.flag` `./portable/profiles/` > `%APPDATA%/PrismMacro/profiles/` precedence, strict profile-name & Windows DOS reserved-name rejection, numeric/schema validation, symlink/1 MiB guards, atomic `NamedTempFile::new_in` + `sync_all` + `persist`, and path-free `IpcError` conversion | ✓ VERIFIED | Direct inspection of `crates/prism-core/src/config.rs` and `cargo test -p prism-core --test config_store` (16/16 passed) verify all precedence, validation (including `WR-05` finite positive `base_movespeed` & positive `max_log_entries`), atomic overwrite, symlink, size, schema, and path-sanitization invariants without touching `%APPDATA%`. |
 | 11 | **[Plan 01-07]** Dark-mode 7-section desktop shell (`main.tsx`, `App.tsx`, `SidebarNav`, `ControlBar`, `StatusSummary`, `LogStream`, `IpcErrorAlert`, `DeferredSectionCard`) covers all 8 explicit `01-UI-SPEC.md` UI Considerations states (`empty`, `loading`, `error`, `populated`, `partial`, `overflow`, `zero-one-many`, `long-text`), XSS-safe text rendering, accent budget discipline, and 10 Hz `SidebarNav`/`ControlBar` re-render isolation | ✓ VERIFIED | Direct inspection of `src/App.tsx` and `src/components/LogStream.tsx` confirms `severityBadgeVariant("Warn") === "outline"` (`WR-07`), atomic selectors, zero direct `@tauri-apps/api` imports, zero Radix `asChild`, zero raw palette classes, zero `dangerouslySetInnerHTML`, and immediate `Stop Macro` dispatch; `src/test/App.test.tsx` passes 11/11. |
 | 12 | **[Plan 01-08]** `prism-sim-harness` delivers fault-injecting `VirtualClock`, shared-handle `RecordingInputDriver` (streaming + retained SHA-256 parity), `DryRunBundle`, 4 committed `insta` golden snapshots (`quick-gather`, `pause-resume`, `focus-loss`, `mid-hold-stop`), hardened `prism-sim` CLI, and seeded 12-hour `ChaCha8Rng` chaos soak | ✓ VERIFIED | `prism-sim-harness` lib (5/5), `prism-sim` CLI unit tests (3/3), `trace_snapshots` (4/4 with 4 committed `.snap` files and 0 `.snap.new`), `soak_12h` (3/3 in 0.77s), and live CLI smoke `cargo run -p prism-sim-harness --bin prism-sim -- --scenario quick-gather` (`finalHeldKeys: 0`, `finalVirtualMs: 1800`, 16 events) all pass. |
-| 13 | **[Plan 01-09 & 01-10]** Tauri v2 host (`src-tauri/`, `com.prismmacro.app`, strict CSP, least-privilege `capabilities/default.json`, valid PNG/ICO icons, `--dry-run` single-instance bypass, `<= 10 Hz` `MacroSupervisor` + `Win32AdapterStub`, 8 `Result<T, IpcError>` commands matching `src/lib/ipc.ts` 1:1) and dual-OS `.github/workflows/ci.yml` compile and pass all offline contract and formatting checks | ✗ FAILED | `prism-app` compiles and passes 13/13 tests (`commands::tests` 3/3 + `supervisor::tests` 8/8 + launch flag tests 2/2) and `cargo clippy --workspace --all-targets -- -D warnings` exits 0, **HOWEVER** `cargo fmt --check` (and `.github/workflows/ci.yml:57` `cargo fmt --all -- --check`) **exits 1** on `src-tauri/src/supervisor.rs:15-20` due to import ordering introduced in CR-02 commit `960d0db` (`#[cfg(test)] use prism_sim_harness::{...}` placed above `use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention}`). |
+| 13 | **[Plan 01-09 & 01-10]** Tauri v2 host (`src-tauri/`, `com.prismmacro.app`, strict CSP, least-privilege `capabilities/default.json`, valid PNG/ICO icons, `--dry-run` single-instance bypass, `<= 10 Hz` `MacroSupervisor` + `Win32AdapterStub`, 8 `Result<T, IpcError>` commands matching `src/lib/ipc.ts` 1:1) and dual-OS `.github/workflows/ci.yml` compile and pass all offline contract and formatting checks | ✓ VERIFIED | After commit `5d68505` formatted `src-tauri/src/supervisor.rs:18-20`, `cargo fmt --all -- --check` exits 0, `cargo clippy --workspace --all-targets -- -D warnings` exits 0 (0 warnings), and `cargo test -p prism-app` passes 13/13 (`commands::tests` 3/3 + `supervisor::tests` 8/8 + launch flag tests 2/2); `.github/workflows/ci.yml` enforces all dual-OS and 3-layer safety invariants. |
 | 14 | **[Plans 01-07 & 01-09 `verification: backstop`]** Visual layout and interactive live dry-run spot-check in `pnpm tauri dev -- --dry-run` (Windows WebView2) confirms `1024×680` (min `800×560`) window geometry, zero clipping across `E1`–`E6`, stable `tabular-nums` width during `<= 10 Hz` `prism://snapshot` updates, working transport controls, and dark-mode contrast/scrollbars | ✓ VERIFIED | Human UAT completed and recorded `result: pass` (`status: complete`, 1/1 passed, 0 issues) in `01-UAT.md` (commit `5ad7a96`), directly confirming native Windows WebView2 rendering, dark theme palette, `1024×680` & `800×560` zero-clipping geometry, `<= 10 Hz` `tabular-nums` updates, `Live Log Stream` dark scrollbars & `N / 500` count, Start→Pause→Resume→immediate Stop lifecycle, and all 7 sidebar sections. |
 
-**Score:** 13/14 truths verified (0 present, behavior-unverified; 1 regression gap in `cargo fmt --check` on `src-tauri/src/supervisor.rs`)
+**Score:** 14/14 truths verified (0 present, behavior-unverified; 0 gaps; 0 human verification items remaining)
 
 ### Advisory (New Scope, Unevidenced)
 
@@ -185,9 +176,9 @@ All 88 plan-declared `must_haves.artifacts` across Plans `01-01` through `01-10`
 | Pure Hexagonal crates (`crates/prism-ports`, `prism-vision`, `prism-plugins-api`, `prism-protocol`, `prism-core`) | 6 pure OS port traits + atomic `request_pause_if_running` (`WR-02`), `GameFacts`/`StubVisionPipeline`, v1 `GatherStrategy`/`VisionExtension`/`StubGatherStrategy`, 10 IPC DTOs + drift guard (`WR-03`), RAII `SafeInputController` (`WR-04`), `EngineRunner` (`CR-03`, `T-01-10`), atomic `ConfigStore` (`WR-05`) | ✓ VERIFIED | All artifacts exist, are substantive (zero stubs/debt markers), wired end-to-end across workspace crates, and verified by 57 Rust unit/integration tests + `safety_boundaries`. |
 | Isolated Win32 stub (`crates/prism-platform-win32`) | Implements all 6 `prism-ports` traits safely offline; isolates `windows` under `cfg(windows)` | ✓ VERIFIED | All 6 traits return `Unsupported`/`Ok(None)`/`Ok(false)` safely offline; 2/2 tests pass on Windows. |
 | Offline simulator & CLI (`crates/prism-sim-harness`, `tests/snapshots/*.snap`, `tests/safety_boundaries.rs`, `tests/soak_12h.rs`, `tests/trace_snapshots.rs`) | Fault-injecting `VirtualClock`, `RecordingInputDriver`/`RecorderHandle`, `DryRunBundle`, `prism-sim` CLI, 4 golden `.snap` files, 12-hour soak, Layer 1 fail-closed safety boundaries (`WR-06`) | ✓ VERIFIED | 9/9 (`01-08`) + 1 (`01-10`) artifacts passed `verify.artifacts`; 4 `.snap` files committed with zero `.snap.new`; 23/23 tests pass + CLI smoke exits 0. |
-| Tauri v2 host (`src-tauri/{Cargo.toml,build.rs,tauri.conf.json,capabilities/default.json,icons/*,src/{main,lib,supervisor,commands}.rs}`) | `com.prismmacro.app`, strict CSP, least-privilege capabilities, valid PNG/ICO icons, `--dry-run`, `MacroSupervisor` (`CR-02`, `CR-03`, `WR-01`, `WR-02`), 8 `Result<T, IpcError>` commands | ⚠️ FORMATTING DRIFT | 12/12 (`01-09`) artifacts passed `verify.artifacts` and 13/13 `prism-app` tests pass, but `src-tauri/src/supervisor.rs:15-20` fails `cargo fmt --check`. |
+| Tauri v2 host (`src-tauri/{Cargo.toml,build.rs,tauri.conf.json,capabilities/default.json,icons/*,src/{main,lib,supervisor,commands}.rs}`) | `com.prismmacro.app`, strict CSP, least-privilege capabilities, valid PNG/ICO icons, `--dry-run`, `MacroSupervisor` (`CR-02`, `CR-03`, `WR-01`, `WR-02`), 8 `Result<T, IpcError>` commands | ✓ VERIFIED | 12/12 (`01-09`) artifacts passed `verify.artifacts`; `cargo fmt --all -- --check` exits 0 (`5d68505`); `cargo clippy --workspace --all-targets -- -D warnings` exits 0; `prism-app` passes 13/13. |
 | Frontend toolchain, generated TS DTOs, IPC/store, & 7-section dark shell (`package.json`, `pnpm-lock.yaml`, `vite/vitest/tsconfig*`, `components.json`, `index.html`, `src/index.css`, `src/types/generated/*.ts`, `src/lib/ipc.ts`, `src/store/macroStore.ts`, `src/App.tsx`, `src/components/*.tsx`, `src/components/ui/*.tsx`, `src/test/*`) | `pnpm` + React 19 + Tailwind v4 dark OKLCH + 7 Base UI primitives + 10 generated DTOs + sole IPC boundary + 500-entry FIFO Zustand store (`WR-01`) + 7-section shell (`WR-07`) + 3 Vitest suites | ✓ VERIFIED | 20/20 (`01-02`) + 10/10 (`01-03` generated `.ts`) + 3/3 (`01-05`) + 9/9 (`01-07`) artifacts passed `verify.artifacts`; 30/30 Vitest tests pass; `pnpm build` emits `dist/`. |
-| Dual-OS GitHub Actions CI (`.github/workflows/ci.yml`) | Hardened `contents: read` dual `ubuntu-latest` + `windows-latest` CI enforcing 3-layer safety, `cargo fmt --all -- --check`, pure crates, `ts-rs` drift, soak, CLI smoke, `cargo-deny`, and Vitest | ✓ VERIFIED | Direct inspection confirms all security, runner-matrix, ordering, and pinned-action invariants; note `Check Rust formatting` (`ci.yml:57`) currently fails against `src-tauri/src/supervisor.rs`. |
+| Dual-OS GitHub Actions CI (`.github/workflows/ci.yml`) | Hardened `contents: read` dual `ubuntu-latest` + `windows-latest` CI enforcing 3-layer safety, `cargo fmt --all -- --check`, pure crates, `ts-rs` drift, soak, CLI smoke, `cargo-deny`, and Vitest | ✓ VERIFIED | Direct inspection confirms all security, runner-matrix, ordering, and pinned-action invariants; every locally runnable CI step passes with exit 0. |
 
 ### Key Link Verification
 
@@ -223,9 +214,9 @@ All 88 plan-declared `must_haves.artifacts` across Plans `01-01` through `01-10`
 | Strict TypeScript typecheck | `pnpm.cmd typecheck` | Exit 0 (0 diagnostics across `tsconfig.app.json` & `tsconfig.node.json`) | ✓ PASS |
 | Headless Vitest UI + `mockIPC` suite | `pnpm.cmd test --run` | Exit 0 — 3 test files, **30/30 passed** (`ipc.test.ts` 13, `smoke.test.tsx` 6, `App.test.tsx` 11) | ✓ PASS |
 | Vite production frontend bundle | `pnpm.cmd build` | Exit 0 — `dist/index.html` (`0.48 kB`), CSS (`52.96 kB`), JS (`300.40 kB`) emitted in 1.30s | ✓ PASS |
-| Rust formatting check (CI gate) | `cargo fmt --check` / `cargo fmt --all -- --check` | **Exit 1** — formatting diff in `src-tauri/src/supervisor.rs:15-20` (`#[cfg(test)] use prism_sim_harness::...` before `use prism_sim_harness::...`) | ✗ FAIL |
+| Rust formatting check (CI gate) | `cargo fmt --all -- --check` | Exit 0 (0 formatting diffs after `5d68505`) | ✓ PASS |
 | Layer 2 strict Clippy lints (`unwrap_used`/`std::thread::sleep` deny) | `cargo clippy --workspace --all-targets -- -D warnings` | Exit 0 (0 warnings across all 8 workspace crates) | ✓ PASS |
-| Full Rust workspace offline test suite | `cargo test --workspace` | Exit 0 — **95/95 passed**, 0 failed across all 8 crates | ✓ PASS |
+| Full Rust workspace offline test suite | `cargo test --workspace` + targeted `cargo test -p prism-app` post-`5d68505` | Exit 0 — **95/95 passed** across all 8 crates (`prism-app` 13/13 re-verified post-`5d68505`) | ✓ PASS |
 | `ts-rs` zero-drift verification | `cargo test --workspace` (`ts_drift`) | Exit 0 — 6/6 passed (`ts_bindings_are_up_to_date` 1/1), zero file mutations | ✓ PASS |
 | Layer 1 external safety boundaries | `cargo test --workspace` (`safety_boundaries`) | Exit 0 — 8/8 passed (5 negative + 3 live workspace audits) | ✓ PASS |
 | 12-hour seeded virtual-clock chaos soak | `cargo test --workspace` (`soak_12h`) | Exit 0 — 3/3 passed in 0.77s (0 stuck keys across `43_200_000 ms`, deterministic SHA-256) | ✓ PASS |
@@ -240,7 +231,7 @@ No `scripts/**/tests/probe-*.sh` probes are declared for Phase 1.
 
 | Requirement | Source Plans | Description | Status | Evidence |
 | --- | --- | --- | --- | --- |
-| **FOUND-01** | `01-01`, `01-09`, `01-10` | Application runs 100% externally using Windows screen capture and standard OS input without reading Roblox memory, injecting DLLs, or installing kernel drivers | ✓ SATISFIED | 3-layer guardrail implemented and passing: Layer 1 `safety_boundaries` (8/8, fail-closed on new crates), Layer 2 workspace Clippy (`unwrap_used`/`disallowed_methods = "deny"`, 0 warnings), Layer 3 `deny.toml` v2 (`CR-01`) + `.github/workflows/ci.yml` (`EmbarkStudios/cargo-deny-action@v2`); `prism-platform-win32` isolates approved Win32 bindings; `src-tauri` enforces least-privilege `["core:default", "log:default"]` and strict self-only CSP; `01-SECURITY.md` records `status: verified` (`25/25` threats closed, `0` open). |
+| **FOUND-01** | `01-01`, `01-09`, `01-10` | Application runs 100% externally using Windows screen capture and standard OS input without reading Roblox memory, injecting DLLs, or installing kernel drivers | ✓ SATISFIED | 3-layer guardrail implemented and passing: Layer 1 `safety_boundaries` (8/8, fail-closed on new crates), Layer 2 workspace Clippy (`unwrap_used`/`disallowed_methods = "deny"`, 0 warnings) + `cargo fmt --all -- --check` (exit 0), Layer 3 `deny.toml` v2 (`CR-01`) + `.github/workflows/ci.yml` (`EmbarkStudios/cargo-deny-action@v2`); `prism-platform-win32` isolates approved Win32 bindings; `src-tauri` enforces least-privilege `["core:default", "log:default"]` and strict self-only CSP; `01-SECURITY.md` records `status: verified` (`25/25` threats closed, `0` open). |
 | **FOUND-02** | `01-01`, `01-04`, `01-06`, `01-08`, `01-09`, `01-10` | Developer and CI can run automated offline unit, state-machine, and 12-hour virtual-clock dry-run tests with zero stuck keys without launching Roblox | ✓ SATISFIED | 95/95 offline Rust tests pass including `SafeInputController` LIFO/Drop/retry cleanup (`safe_input` 8/8), `EngineRunner` FSM (`engine_runner` 11/11), atomic `ConfigStore` (`config_store` 16/16), `insta` golden snapshots (`trace_snapshots` 4/4), seeded 12-hour chaos soak (`soak_12h` 3/3), `prism-sim` CLI smoke, and `MacroSupervisor` dry-run/panic-recovery/pacing/Drop tests (`prism-app` 13/13). |
 | **FOUND-04** | `01-02`, `01-03`, `01-05`, `01-07`, `01-09`, `01-10` | Developer and CI can verify desktop UI views and IPC commands headlessly using mocked backend state | ✓ SATISFIED | 30/30 headless Vitest tests pass under `jsdom` + `mockIPC(..., { shouldMockEvents: true })` (`smoke.test.tsx` 6, `ipc.test.ts` 13, `App.test.tsx` 11), `ts_bindings_are_up_to_date` passes 1/1 with 10 committed `src/types/generated/*.ts` files, `commands::tests::ipc_contract_parity_with_frontend_src_lib_ipc_ts` locks 1:1 command parity, and human UAT (`01-UAT.md`) passed native Windows WebView2 visual/interactive verification. |
 
@@ -258,9 +249,7 @@ Every prohibition declared across `01-01-PLAN.md` through `01-10-PLAN.md` is `ve
 
 | File | Line | Pattern | Severity | Impact |
 | --- | --- | --- | --- | --- |
-| `src-tauri/src/supervisor.rs` | 15–20 | `rustfmt` import ordering drift (`#[cfg(test)] use prism_sim_harness::...` before `use prism_sim_harness::...`) | 🛑 Blocker | Causes `cargo fmt --check` and `.github/workflows/ci.yml:57` (`cargo fmt --all -- --check`) to exit 1. |
-
-*(Debt marker scan across all `.rs`, `.ts`, and `.tsx` files under `crates/`, `src/`, and `src-tauri/` found 0 `TBD`/`FIXME`/`XXX`/`TODO`/`HACK`/`PLACEHOLDER`/`console.log` matches.)*
+| *(none)* | — | Scanned all `.rs`, `.ts`, and `.tsx` files under `crates/`, `src/`, and `src-tauri/` for `TBD`, `FIXME`, `XXX`, `TODO`, `HACK`, `PLACEHOLDER`, and `console.log`, and verified `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` | ℹ️ Info | **0 blockers, 0 warnings, 0 debt markers found.** |
 
 ### Human Verification Required
 
@@ -268,12 +257,9 @@ None — the previously pending `verification: backstop` item (Native Windows We
 
 ### Gaps Summary
 
-All functional, security (`01-SECURITY.md`: 25/25 closed), headless UI (`30/30` Vitest), Rust workspace (`95/95` Cargo tests), strict Clippy (`0` warnings), `prism-sim` CLI, and human UAT (`01-UAT.md`: `1/1` passed) checks pass cleanly after the 10 code-review fixes (`01-REVIEW-FIX.md`).
-
-However, re-verification caught **1 regression gap** introduced during code-review fix commit `960d0db` (`CR-02`):
-1. **`cargo fmt --check` fails on `src-tauri/src/supervisor.rs:15-20`** — `#[cfg(test)] use prism_sim_harness::{FaultKind, RecorderHandle, VirtualClock};` appears before `use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention};`, causing `cargo fmt --all -- --check` (enforced on line 57 of `.github/workflows/ci.yml`) to fail with exit code 1. Running `cargo fmt` resolves this in a 2-line import swap.
+No gaps remain. All 14/14 Phase 01 must-haves are verified (`0` blockers, `0` failed truths, `0` orphaned requirements, `0` debt markers, `0` open security threats in `01-SECURITY.md`, `1/1` UAT passed in `01-UAT.md`, `30/30` Vitest tests passed, `95/95` Cargo workspace tests passed, `cargo fmt --all -- --check` exited 0 after `5d68505`, strict Clippy `-D warnings` exited 0, and `prism-sim --scenario quick-gather` exited 0). Phase 01 goal is achieved and ready to transition.
 
 ---
 
-_Verified: 2026-12-31T15:20:00Z_
+_Verified: 2026-12-31T15:33:00Z_
 _Verifier: the agent (gsd-verifier)_
