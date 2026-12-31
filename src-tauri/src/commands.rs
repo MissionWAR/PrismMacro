@@ -3,80 +3,56 @@
 //! Every `#[tauri::command]` delegates to a testable `handle_*` helper taking `&MacroSupervisor`
 //! and returns a structured `Result<T, IpcError>` with zero host filesystem path leakage.
 
-use prism_protocol::{AppConfig, EngineSnapshot, IpcError, IpcErrorCode};
+use prism_protocol::{AppConfig, EngineSnapshot, IpcError};
 use tauri::State;
 
 use crate::supervisor::MacroSupervisor;
 
 /// Core handler backing the `get_snapshot` Tauri command.
-pub fn handle_get_snapshot(_supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+pub fn handle_get_snapshot(supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
+    supervisor.get_snapshot()
 }
 
 /// Core handler backing the `start_macro` Tauri command.
-pub fn handle_start_macro(_supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+pub fn handle_start_macro(supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
+    supervisor.start_macro()
 }
 
 /// Core handler backing the `pause_macro` Tauri command.
-pub fn handle_pause_macro(_supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+pub fn handle_pause_macro(supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
+    supervisor.pause_macro()
 }
 
 /// Core handler backing the `resume_macro` Tauri command.
-pub fn handle_resume_macro(_supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+pub fn handle_resume_macro(supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
+    supervisor.resume_macro()
 }
 
 /// Core handler backing the `stop_macro` Tauri command.
-pub fn handle_stop_macro(_supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+pub fn handle_stop_macro(supervisor: &MacroSupervisor) -> Result<EngineSnapshot, IpcError> {
+    supervisor.stop_macro()
 }
 
 /// Core handler backing the `list_profiles` Tauri command.
-pub fn handle_list_profiles(_supervisor: &MacroSupervisor) -> Result<Vec<String>, IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+pub fn handle_list_profiles(supervisor: &MacroSupervisor) -> Result<Vec<String>, IpcError> {
+    supervisor.list_profiles()
 }
 
 /// Core handler backing the `load_profile` Tauri command.
 pub fn handle_load_profile(
-    _supervisor: &MacroSupervisor,
-    _name: &str,
+    supervisor: &MacroSupervisor,
+    name: &str,
 ) -> Result<AppConfig, IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+    supervisor.load_profile(name)
 }
 
 /// Core handler backing the `save_profile` Tauri command.
 pub fn handle_save_profile(
-    _supervisor: &MacroSupervisor,
-    _name: &str,
-    _config: &AppConfig,
+    supervisor: &MacroSupervisor,
+    name: &str,
+    config: &AppConfig,
 ) -> Result<(), IpcError> {
-    Err(IpcError::new(
-        IpcErrorCode::InternalError,
-        "command not yet implemented",
-    ))
+    supervisor.save_profile(name, config)
 }
 
 /// Returns the latest immutable [`EngineSnapshot`].
@@ -141,7 +117,7 @@ mod tests {
     use std::sync::Arc;
 
     use prism_core::ConfigStore;
-    use prism_protocol::{LifecycleState, LogEvent, RunMode};
+    use prism_protocol::{IpcErrorCode, LifecycleState, LogEvent, RunMode};
     use tempfile::TempDir;
 
     use super::*;
@@ -166,7 +142,9 @@ mod tests {
             "IpcError leaked host temp dir path: {combined}"
         );
         assert!(
-            !combined.contains(":\\") && !combined.contains("/tmp/") && !combined.contains("\\Users\\"),
+            !combined.contains(":\\")
+                && !combined.contains("/tmp/")
+                && !combined.contains("\\Users\\"),
             "IpcError leaked raw filesystem path: {combined}"
         );
     }
@@ -201,10 +179,15 @@ mod tests {
         assert_eq!(stopped.lifecycle, LifecycleState::Idle);
         assert_eq!(stopped.held_key_count, 0);
 
-        assert_eq!(handle_list_profiles(&supervisor).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            handle_list_profiles(&supervisor).unwrap(),
+            Vec::<String>::new()
+        );
 
-        let mut cfg = AppConfig::default();
-        cfg.base_movespeed = 31.25;
+        let cfg = AppConfig {
+            base_movespeed: 31.25,
+            ..Default::default()
+        };
         handle_save_profile(&supervisor, "red_hive", &cfg).unwrap();
         assert_eq!(
             handle_list_profiles(&supervisor).unwrap(),
@@ -239,10 +222,9 @@ mod tests {
             &fs::read_to_string(tauri_dir.join("capabilities/default.json")).unwrap(),
         )
         .unwrap();
-        let conf_json: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(tauri_dir.join("tauri.conf.json")).unwrap(),
-        )
-        .unwrap();
+        let conf_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(tauri_dir.join("tauri.conf.json")).unwrap())
+                .unwrap();
 
         let expected_commands = [
             "get_snapshot",
@@ -270,7 +252,7 @@ mod tests {
             );
         }
 
-        // Broadcast via app.emit ONLY; never emit_to or emit_filter (D-15).
+        // Broadcast via app.emit ONLY; never targeted or filtered event emitters (D-15).
         assert!(
             lib_rs.contains(".emit(EVENT_SNAPSHOT"),
             "src-tauri/src/lib.rs must broadcast EVENT_SNAPSHOT via .emit(...)"

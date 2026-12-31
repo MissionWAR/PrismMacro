@@ -182,7 +182,9 @@ struct SupervisorShared {
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn worker_loop(shared: Arc<SupervisorShared>) {
@@ -744,9 +746,11 @@ mod tests {
 
         assert_eq!(supervisor.list_profiles().unwrap(), Vec::<String>::new());
 
-        let mut cfg = AppConfig::default();
-        cfg.base_movespeed = 34.5;
-        cfg.hive_slot = Some(4);
+        let cfg = AppConfig {
+            base_movespeed: 34.5,
+            hive_slot: Some(4),
+            ..Default::default()
+        };
         supervisor.save_profile("blue_hive", &cfg).unwrap();
 
         assert_eq!(

@@ -3,8 +3,15 @@
 pub mod commands;
 pub mod supervisor;
 
-use prism_protocol::RunMode;
-use tauri::Manager;
+use std::sync::Arc;
+
+use prism_core::ConfigStore;
+use prism_protocol::{EVENT_LOG, EVENT_SNAPSHOT, EngineSnapshot, LogEvent, LogLevel, RunMode};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::supervisor::{MacroSupervisor, TelemetrySink};
+
+const LOG_TARGET_APP: &str = "prism_app";
 
 /// Parsed process launch flags controlling dry-run simulation and single-instance locking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +48,32 @@ pub const fn should_enable_single_instance(options: &LaunchOptions) -> bool {
     !options.dry_run
 }
 
+/// Production [`TelemetrySink`] broadcasting `prism://snapshot` and `prism://log` via `app.emit`.
+pub struct TauriTelemetrySink {
+    app: AppHandle,
+}
+
+impl TauriTelemetrySink {
+    /// Creates a new [`TauriTelemetrySink`] bound to the given Tauri [`AppHandle`].
+    pub fn new(app: AppHandle) -> Self {
+        Self { app }
+    }
+}
+
+impl TelemetrySink for TauriTelemetrySink {
+    fn emit_snapshot(&self, snapshot: &EngineSnapshot) {
+        if let Err(err) = self.app.emit(EVENT_SNAPSHOT, snapshot) {
+            tracing::warn!(error = %err, "failed to emit prism://snapshot");
+        }
+    }
+
+    fn emit_log(&self, event: &LogEvent) {
+        if let Err(err) = self.app.emit(EVENT_LOG, event) {
+            tracing::warn!(error = %err, "failed to emit prism://log");
+        }
+    }
+}
+
 /// Launches the Prism Macro Tauri v2 desktop application.
 pub fn run() {
     let options = parse_launch_options(std::env::args());
@@ -60,10 +93,41 @@ pub fn run() {
 
     let result = builder
         .setup(move |app| {
-            app.manage(options);
+            let config_store = ConfigStore::from_environment(None)
+                .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+            let sink = Arc::new(TauriTelemetrySink::new(app.handle().clone()));
+            let run_mode = options.run_mode();
+            let supervisor = MacroSupervisor::new(
+                run_mode,
+                config_store,
+                Arc::clone(&sink) as Arc<dyn TelemetrySink>,
+            )
+            .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
+
+            app.manage(supervisor);
+
+            let mode_label = match run_mode {
+                RunMode::DryRun => "Dry-Run",
+                RunMode::Live => "Live (Phase 1 Stub)",
+            };
+            sink.emit_log(&LogEvent::new(
+                0,
+                LogLevel::Info,
+                LOG_TARGET_APP,
+                format!("Prism Macro initialized in {mode_label} mode."),
+            ));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![])
+        .invoke_handler(tauri::generate_handler![
+            commands::get_snapshot,
+            commands::start_macro,
+            commands::pause_macro,
+            commands::resume_macro,
+            commands::stop_macro,
+            commands::list_profiles,
+            commands::load_profile,
+            commands::save_profile,
+        ])
         .run(tauri::generate_context!());
 
     if let Err(err) = result {
