@@ -270,6 +270,16 @@ fn evaluate_dependency_boundaries(graph: &WorkspaceDepGraph) -> Vec<BoundaryViol
     for member in &graph.workspace_members {
         let is_pure = PURE_CRATES.contains(&member.as_str());
         let is_tauri_host = member == "prism-app";
+        let is_win32_isolated = member == WIN32_ISOLATED_CRATE;
+
+        if !is_pure && !is_tauri_host && !is_win32_isolated {
+            violations.push(BoundaryViolation {
+                scope: "unclassified-workspace-member",
+                crate_name: member.clone(),
+                offender: member.clone(),
+                detail: "every workspace member must be explicitly classified in safety_boundaries.rs (PURE_CRATES, WIN32_ISOLATED_CRATE, or prism-app) so new crates never fail open".to_string(),
+            });
+        }
 
         // Scope 1: direct Win32 bans (pure crates + prism-app) and direct UI bans (pure crates)
         if let Some(direct) = graph.direct_deps.get(member) {
@@ -969,19 +979,34 @@ fn negative_rejects_forbidden_source_tokens_and_weakened_guardrail_configs() {
 }
 
 #[test]
+fn negative_rejects_unclassified_workspace_member_so_new_crates_fail_closed() {
+    let mut graph = baseline_clean_graph();
+    graph.add_direct_dep("prism-quests", "windows");
+
+    let violations = evaluate_dependency_boundaries(&graph);
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.scope == "unclassified-workspace-member" && v.crate_name == "prism-quests"),
+        "expected unclassified workspace member `prism-quests` to be rejected, got: {violations:#?}"
+    );
+}
+
+#[test]
 fn workspace_dependency_graph_satisfies_external_safety_boundaries() {
     let metadata = MetadataCommand::new()
         .exec()
         .expect("cargo metadata must succeed for workspace");
     let graph = WorkspaceDepGraph::from_cargo_metadata(&metadata);
 
-    for expected in EXPECTED_WORKSPACE_MEMBERS {
-        assert!(
-            graph.workspace_members.contains(*expected),
-            "expected workspace member `{expected}` in cargo metadata, found: {:?}",
-            graph.workspace_members
-        );
-    }
+    let expected_members: BTreeSet<String> = EXPECTED_WORKSPACE_MEMBERS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert_eq!(
+        graph.workspace_members, expected_members,
+        "workspace members must match EXPECTED_WORKSPACE_MEMBERS exactly so newly added crates cannot fail open"
+    );
 
     let violations = evaluate_dependency_boundaries(&graph);
     assert!(
