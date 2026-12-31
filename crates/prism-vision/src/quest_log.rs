@@ -8,8 +8,10 @@ use image::RgbImage;
 use prism_ports::FrameBuffer;
 use serde::{Deserialize, Serialize};
 
-use crate::profile::VisionProfile;
-use crate::{HudAnchors, VisionError};
+use crate::color::{bgr_to_luma, crop_roi_to_rgb};
+use crate::profile::{RoiId, VisionProfile};
+use crate::viewport::ViewportMapper;
+use crate::{HudAnchors, PixelRect, VisionError};
 
 /// Default hard cap on frames processed in a single Quest Log scroll scan (`T-02-16`).
 pub const DEFAULT_MAX_QUEST_SCAN_FRAMES: usize = 32;
@@ -117,42 +119,471 @@ pub struct StitchResult {
 /// Validates `frame`, resolves `RoiId::QuestPanel` via `ViewportMapper`, and trims the rightmost
 /// `scrollbar_margin_frac` strip so moving scrollbar thumbs never corrupt stitching (`D-13`).
 pub fn crop_quest_panel_excluding_scrollbar(
-    _frame: &FrameBuffer,
-    _profile: &VisionProfile,
-    _anchors: &HudAnchors,
+    frame: &FrameBuffer,
+    profile: &VisionProfile,
+    anchors: &HudAnchors,
 ) -> Result<RgbImage, VisionError> {
-    Ok(RgbImage::new(0, 0))
+    crate::validate_frame_buffer(frame)?;
+
+    let roi = ViewportMapper::new(profile)
+        .resolve_roi(frame, anchors, RoiId::QuestPanel)
+        .clamp_to(frame.width, frame.height);
+
+    let raw_margin = profile.thresholds.quest_log.scrollbar_margin_frac;
+    let margin_frac = if raw_margin.is_finite() {
+        raw_margin.clamp(0.0, 0.40)
+    } else {
+        0.09
+    };
+
+    let trim_px = ((roi.width as f32) * margin_frac).round() as u32;
+    let trimmed_width = if roi.width > 0 {
+        roi.width.saturating_sub(trim_px).max(1)
+    } else {
+        0
+    };
+
+    let trimmed = PixelRect {
+        x: roi.x,
+        y: roi.y,
+        width: trimmed_width,
+        height: roi.height,
+    }
+    .clamp_to(frame.width, frame.height);
+
+    Ok(crop_roi_to_rgb(frame, trimmed))
 }
 
 /// Computes mean absolute RGB difference between two Quest Panel crops (`D-13`).
-pub fn panel_crop_mad(_prev: &RgbImage, _curr: &RgbImage) -> f32 {
-    255.0
+pub fn panel_crop_mad(prev: &RgbImage, curr: &RgbImage) -> f32 {
+    if prev.width() == 0 || prev.height() == 0 || curr.width() == 0 || curr.height() == 0 {
+        return 255.0;
+    }
+
+    let max_w = prev.width().max(curr.width());
+    let min_w = prev.width().min(curr.width());
+    let max_h = prev.height().max(curr.height());
+    let min_h = prev.height().min(curr.height());
+
+    // Reject dimension mismatches > 25% so resolution changes never false-plateau.
+    if (max_w - min_w).saturating_mul(4) > max_w || (max_h - min_h).saturating_mul(4) > max_h {
+        return 255.0;
+    }
+
+    let area = u64::from(min_w).saturating_mul(u64::from(min_h));
+    let stride = if area > 200_000 { 2usize } else { 1usize };
+
+    let mut diff_sum = 0u64;
+    let mut sample_count = 0u64;
+    for y in (0..min_h).step_by(stride) {
+        for x in (0..min_w).step_by(stride) {
+            let p1 = prev.get_pixel(x, y).0;
+            let p2 = curr.get_pixel(x, y).0;
+            let dr = u64::from(p1[0].abs_diff(p2[0]));
+            let dg = u64::from(p1[1].abs_diff(p2[1]));
+            let db = u64::from(p1[2].abs_diff(p2[2]));
+            diff_sum = diff_sum.saturating_add(dr + dg + db);
+            sample_count = sample_count.saturating_add(1);
+        }
+    }
+
+    if sample_count == 0 {
+        255.0
+    } else {
+        (diff_sum as f64 / (sample_count as f64 * 3.0)) as f32
+    }
 }
 
 /// Returns `true` when two consecutive Quest Panel crops are within `max_mad` (`D-13`).
-pub fn is_panel_crop_plateau(_prev: &RgbImage, _curr: &RgbImage, _max_mad: f32) -> bool {
-    false
+pub fn is_panel_crop_plateau(prev: &RgbImage, curr: &RgbImage, max_mad: f32) -> bool {
+    max_mad.is_finite() && max_mad >= 0.0 && panel_crop_mad(prev, curr) <= max_mad
 }
 
 /// Computes a 1D per-row luminance + horizontal gradient signature for fast vertical NCC (`D-14`).
-pub fn compute_row_signature(_img: &RgbImage) -> Vec<f32> {
-    Vec::new()
+pub fn compute_row_signature(img: &RgbImage) -> Vec<f32> {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+
+    let mut sig = Vec::with_capacity(h as usize);
+    for y in 0..h {
+        let mut luma_sum = 0u64;
+        let mut dx_sum = 0u64;
+        let mut prev_luma = 0u8;
+        for x in 0..w {
+            let rgb = img.get_pixel(x, y).0;
+            let luma = bgr_to_luma(rgb[2], rgb[1], rgb[0]);
+            luma_sum = luma_sum.saturating_add(u64::from(luma));
+            if x > 0 {
+                dx_sum = dx_sum.saturating_add(u64::from(luma.abs_diff(prev_luma)));
+            }
+            prev_luma = luma;
+        }
+        let mean_luma = luma_sum as f32 / w as f32;
+        let mean_abs_dx = if w > 1 {
+            dx_sum as f32 / (w - 1) as f32
+        } else {
+            0.0
+        };
+        sig.push(0.65 * mean_luma + 0.35 * mean_abs_dx);
+    }
+
+    sig
+}
+
+fn zero_mean_ncc_1d(a: &[f32], b: &[f32]) -> Option<f32> {
+    let n = a.len().min(b.len());
+    if n < 2 {
+        return None;
+    }
+
+    let inv_n = 1.0 / (n as f64);
+    let mean_a = a[..n].iter().map(|&v| f64::from(v)).sum::<f64>() * inv_n;
+    let mean_b = b[..n].iter().map(|&v| f64::from(v)).sum::<f64>() * inv_n;
+
+    let mut cov = 0.0f64;
+    let mut var_a = 0.0f64;
+    let mut var_b = 0.0f64;
+    for i in 0..n {
+        let da = f64::from(a[i]) - mean_a;
+        let db = f64::from(b[i]) - mean_b;
+        cov += da * db;
+        var_a += da * da;
+        var_b += db * db;
+    }
+
+    let mean_var_a = var_a * inv_n;
+    let mean_var_b = var_b * inv_n;
+    if mean_var_a < 1e-4 || mean_var_b < 1e-4 {
+        return None;
+    }
+
+    let denom = (var_a * var_b).sqrt();
+    if !denom.is_finite() || denom <= f64::EPSILON {
+        return None;
+    }
+
+    let score = (cov / denom) as f32;
+    if score.is_finite() {
+        Some(score.clamp(-1.0, 1.0))
+    } else {
+        None
+    }
+}
+
+fn strided_2d_luma_ncc(
+    prev: &RgbImage,
+    curr: &RgbImage,
+    shift_rows: u32,
+    overlap_rows: u32,
+    common_w: u32,
+) -> Option<f32> {
+    if overlap_rows == 0 || common_w == 0 {
+        return None;
+    }
+
+    let col_stride = (common_w / 48).max(1) as usize;
+    let row_stride = (overlap_rows / 48).max(1) as usize;
+
+    let mut count = 0usize;
+    let mut sum_a = 0.0f64;
+    let mut sum_b = 0.0f64;
+    let mut sum_aa = 0.0f64;
+    let mut sum_bb = 0.0f64;
+    let mut sum_ab = 0.0f64;
+
+    for dy in (0..overlap_rows).step_by(row_stride) {
+        let py = shift_rows.saturating_add(dy);
+        if py >= prev.height() || dy >= curr.height() {
+            break;
+        }
+        for x in (0..common_w).step_by(col_stride) {
+            let pa = prev.get_pixel(x, py).0;
+            let pb = curr.get_pixel(x, dy).0;
+            let la = f64::from(bgr_to_luma(pa[2], pa[1], pa[0]));
+            let lb = f64::from(bgr_to_luma(pb[2], pb[1], pb[0]));
+            sum_a += la;
+            sum_b += lb;
+            sum_aa += la * la;
+            sum_bb += lb * lb;
+            sum_ab += la * lb;
+            count += 1;
+        }
+    }
+
+    if count < 4 {
+        return None;
+    }
+
+    let nf = count as f64;
+    let var_a = sum_aa - (sum_a * sum_a) / nf;
+    let var_b = sum_bb - (sum_b * sum_b) / nf;
+    if var_a / nf < 1e-4 || var_b / nf < 1e-4 {
+        return None;
+    }
+
+    let denom = (var_a * var_b).sqrt();
+    if !denom.is_finite() || denom <= f64::EPSILON {
+        return None;
+    }
+
+    let cov = sum_ab - (sum_a * sum_b) / nf;
+    let score = (cov / denom) as f32;
+    if score.is_finite() {
+        Some(score.clamp(-1.0, 1.0))
+    } else {
+        None
+    }
 }
 
 /// Finds the best vertical scroll seam alignment between `prev` and `curr` using 1D row-signature
 /// NCC verified by strided 2D grayscale NCC (`D-14`).
 pub fn find_vertical_seam_ncc(
-    _prev: &RgbImage,
-    _curr: &RgbImage,
-    _min_overlap_rows: u32,
+    prev: &RgbImage,
+    curr: &RgbImage,
+    min_overlap_rows: u32,
 ) -> Option<SeamMatch> {
-    None
+    if prev.width() == 0 || prev.height() == 0 || curr.width() == 0 || curr.height() == 0 {
+        return None;
+    }
+    if prev.width().abs_diff(curr.width()) > 2 {
+        return None;
+    }
+
+    let common_w = prev.width().min(curr.width());
+    let min_ov = min_overlap_rows.max(4).min(prev.height()).min(curr.height());
+    if prev.height() <= min_ov {
+        return None;
+    }
+
+    let sig_prev = compute_row_signature(prev);
+    let sig_curr = compute_row_signature(curr);
+
+    // Keep top-4 1D NCC candidates above 0.45 for fast 2D verification.
+    let mut top_candidates: [(u32, u32, f32); 4] = [(0, 0, f32::NEG_INFINITY); 4];
+    let mut candidate_count = 0usize;
+
+    let max_shift = prev.height().saturating_sub(min_ov);
+    for shift_rows in 1..=max_shift {
+        let overlap_rows = prev.height().saturating_sub(shift_rows).min(curr.height());
+        if overlap_rows < min_ov {
+            continue;
+        }
+        let s = shift_rows as usize;
+        let ov = overlap_rows as usize;
+        let (Some(prev_slice), Some(curr_slice)) =
+            (sig_prev.get(s..s.saturating_add(ov)), sig_curr.get(0..ov))
+        else {
+            continue;
+        };
+
+        let Some(ncc_1d) = zero_mean_ncc_1d(prev_slice, curr_slice) else {
+            continue;
+        };
+        if ncc_1d < 0.45 {
+            continue;
+        }
+
+        if candidate_count < 4 {
+            top_candidates[candidate_count] = (shift_rows, overlap_rows, ncc_1d);
+            candidate_count += 1;
+        } else {
+            let mut min_idx = 0usize;
+            for i in 1..4 {
+                if top_candidates[i].2 < top_candidates[min_idx].2 {
+                    min_idx = i;
+                }
+            }
+            if ncc_1d > top_candidates[min_idx].2 {
+                top_candidates[min_idx] = (shift_rows, overlap_rows, ncc_1d);
+            }
+        }
+    }
+
+    let mut best: Option<SeamMatch> = None;
+    for &(shift_rows, overlap_rows, ncc_1d) in &top_candidates[..candidate_count] {
+        let Some(ncc_2d) = strided_2d_luma_ncc(prev, curr, shift_rows, overlap_rows, common_w)
+        else {
+            continue;
+        };
+        let score = ncc_1d.min(ncc_2d).clamp(-1.0, 1.0);
+        if best.is_none_or(|b| score > b.ncc_score) {
+            best = Some(SeamMatch {
+                shift_rows,
+                overlap_rows,
+                ncc_score: score,
+            });
+        }
+    }
+
+    best
+}
+
+fn clamp_image_height(img: &RgbImage, max_height: u32) -> (RgbImage, bool) {
+    if img.height() <= max_height {
+        return (img.clone(), false);
+    }
+
+    let w = img.width();
+    let h = max_height;
+    let Some(byte_len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(3))
+    else {
+        return (RgbImage::new(0, 0), true);
+    };
+
+    let raw = img.as_raw();
+    let Some(slice) = raw.get(..byte_len) else {
+        return (RgbImage::new(0, 0), true);
+    };
+
+    match RgbImage::from_raw(w, h, slice.to_vec()) {
+        Some(clamped) => (clamped, true),
+        None => (RgbImage::new(0, 0), true),
+    }
+}
+
+fn append_crop_rows(base: &mut RgbImage, src: &RgbImage, start_row: u32, row_count: u32) -> bool {
+    if row_count == 0 || base.width() != src.width() {
+        return false;
+    }
+
+    let w = base.width();
+    let Some(new_height) = base.height().checked_add(row_count) else {
+        return false;
+    };
+    let Some(row_bytes) = (w as usize).checked_mul(3) else {
+        return false;
+    };
+    let Some(src_offset) = (start_row as usize).checked_mul(row_bytes) else {
+        return false;
+    };
+    let Some(add_bytes) = (row_count as usize).checked_mul(row_bytes) else {
+        return false;
+    };
+    let Some(src_end) = src_offset.checked_add(add_bytes) else {
+        return false;
+    };
+    let Some(src_slice) = src.as_raw().get(src_offset..src_end) else {
+        return false;
+    };
+
+    let base_raw = base.as_raw();
+    let Some(total_bytes) = base_raw.len().checked_add(add_bytes) else {
+        return false;
+    };
+
+    let mut combined = Vec::with_capacity(total_bytes);
+    combined.extend_from_slice(base_raw);
+    combined.extend_from_slice(src_slice);
+
+    if let Some(extended) = RgbImage::from_raw(w, new_height, combined) {
+        *base = extended;
+        true
+    } else {
+        false
+    }
 }
 
 /// Stitches consecutive scrollbar-excluded Quest Panel crops into continuous RGB strip segments,
 /// stopping on bottom-of-list plateaus and enforcing hard OOM bounds (`D-14`, `T-02-16`).
-pub fn stitch_panel_crops(_crops: &[RgbImage], _config: &QuestStitchConfig) -> StitchResult {
-    StitchResult::default()
+pub fn stitch_panel_crops(crops: &[RgbImage], config: &QuestStitchConfig) -> StitchResult {
+    let cfg = config.sanitized();
+    if crops.is_empty() {
+        return StitchResult::default();
+    }
+
+    let limit = crops.len().min(cfg.max_frames);
+    let frames_truncated = crops.len() > cfg.max_frames;
+
+    let (first_img, first_capped) = clamp_image_height(&crops[0], cfg.max_stitched_height_px);
+    let mut segments = vec![StitchedStripSegment {
+        image: first_img,
+        source_frame_indices: vec![0],
+        seam_scores: Vec::new(),
+        height_capped: first_capped,
+    }];
+
+    let mut prev_crop = &crops[0];
+    let mut identical_run_len = 1usize;
+    let mut frames_processed = 1usize;
+    let mut plateau_detected = false;
+    let mut seam_stitch_count = 0usize;
+    let mut fallback_split_count = 0usize;
+
+    for (idx, curr) in crops.iter().enumerate().take(limit).skip(1) {
+        frames_processed += 1;
+
+        if is_panel_crop_plateau(prev_crop, curr, cfg.plateau_max_mad) {
+            identical_run_len += 1;
+            prev_crop = curr;
+            if identical_run_len >= cfg.plateau_consecutive_frames {
+                plateau_detected = true;
+                break;
+            }
+            continue;
+        }
+        identical_run_len = 1;
+
+        let seam_opt = find_vertical_seam_ncc(prev_crop, curr, DEFAULT_MIN_OVERLAP_ROWS);
+        let can_stitch = seam_opt
+            .zip(segments.last())
+            .filter(|(seam, active)| {
+                seam.ncc_score >= cfg.ncc_seam_min_score
+                    && seam.shift_rows > 0
+                    && seam.overlap_rows < curr.height()
+                    && curr.width() == active.image.width()
+            })
+            .map(|(seam, _)| seam);
+
+        if let (Some(seam), Some(active_seg)) = (can_stitch, segments.last_mut()) {
+            let new_rows = curr.height().saturating_sub(seam.overlap_rows);
+            let remaining = cfg
+                .max_stitched_height_px
+                .saturating_sub(active_seg.image.height());
+            let rows_to_append = new_rows.min(remaining);
+            if rows_to_append > 0 {
+                let appended = append_crop_rows(
+                    &mut active_seg.image,
+                    curr,
+                    seam.overlap_rows,
+                    rows_to_append,
+                );
+                if !appended {
+                    active_seg.height_capped = true;
+                }
+            }
+            if rows_to_append < new_rows {
+                active_seg.height_capped = true;
+            }
+            active_seg.source_frame_indices.push(idx);
+            active_seg.seam_scores.push(seam.ncc_score);
+            seam_stitch_count += 1;
+        } else {
+            let (seg_img, capped) = clamp_image_height(curr, cfg.max_stitched_height_px);
+            segments.push(StitchedStripSegment {
+                image: seg_img,
+                source_frame_indices: vec![idx],
+                seam_scores: Vec::new(),
+                height_capped: capped,
+            });
+            fallback_split_count += 1;
+        }
+
+        prev_crop = curr;
+    }
+
+    StitchResult {
+        segments,
+        frames_processed,
+        frames_truncated,
+        plateau_detected,
+        seam_stitch_count,
+        fallback_split_count,
+    }
 }
 
 #[cfg(test)]
