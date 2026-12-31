@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +17,8 @@ use prism_ports::{
 };
 use prism_protocol::{AppConfig, LifecycleState, RunMode};
 use prism_vision::StubVisionPipeline;
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -691,6 +694,25 @@ pub struct DryRunBundle {
     pub window: MockWindowHandle,
 }
 
+fn build_runner_from_parts(
+    clock: Arc<VirtualClock>,
+    driver: RecordingInputDriver,
+    window_manager: MockWindowManager,
+    config: AppConfig,
+) -> Result<DryRunEngine, EngineError> {
+    let capture = SyntheticCapture::new(Arc::clone(&clock));
+    let input = SafeInputController::new(driver, clock);
+    EngineRunner::new(
+        input,
+        capture,
+        window_manager,
+        StubVisionPipeline::new(),
+        StubGatherStrategy::new(),
+        config,
+        RunMode::DryRun,
+    )
+}
+
 /// Constructs a verified dry-run [`DryRunBundle`] retaining full input timelines.
 pub fn build_dry_run_runner(config: AppConfig) -> Result<DryRunBundle, EngineError> {
     build_dry_run_runner_with_retention(config, true)
@@ -704,19 +726,9 @@ pub fn build_dry_run_runner_with_retention(
     let clock = Arc::new(VirtualClock::new(0));
     let driver = RecordingInputDriver::with_retention(Arc::clone(&clock), retain_events);
     let recorder = driver.handle();
-    let capture = SyntheticCapture::new(Arc::clone(&clock));
     let window_manager = MockWindowManager::new();
     let window = window_manager.handle();
-    let input = SafeInputController::new(driver, Arc::clone(&clock));
-    let runner = EngineRunner::new(
-        input,
-        capture,
-        window_manager,
-        StubVisionPipeline::new(),
-        StubGatherStrategy::new(),
-        config,
-        RunMode::DryRun,
-    )?;
+    let runner = build_runner_from_parts(Arc::clone(&clock), driver, window_manager, config)?;
 
     Ok(DryRunBundle {
         runner,
@@ -832,9 +844,24 @@ pub fn run_named_scenario(
     }
 
     if scenario == SimScenario::ChaosSoak {
-        return Err(SimError::Io(
-            "chaos soak scenario is not yet implemented".to_owned(),
-        ));
+        let soak_report = run_chaos_soak(SoakConfig {
+            seed,
+            duration_ms: duration_ms.unwrap_or(60_000),
+            config,
+            ..SoakConfig::default()
+        })?;
+        return Ok(ScenarioReport {
+            scenario,
+            seed: soak_report.seed,
+            final_lifecycle: LifecycleState::Idle,
+            final_virtual_ms: soak_report.final_virtual_ms,
+            tick_count: soak_report.tick_count,
+            total_events: soak_report.total_events,
+            final_held_keys: soak_report.final_held_keys,
+            peak_held_keys: soak_report.peak_held_keys,
+            trace_sha256: soak_report.trace_sha256,
+            timeline: Vec::new(),
+        });
     }
 
     let mut bundle = build_dry_run_runner(config)?;
@@ -911,19 +938,256 @@ pub fn run_named_scenario(
     })
 }
 
+fn next_chaos_fault_kind(
+    rng: &mut ChaCha8Rng,
+    bag: &mut [FaultKind; 4],
+    cursor: &mut usize,
+) -> FaultKind {
+    if *cursor >= bag.len() {
+        // Deterministic Fisher-Yates shuffle guaranteeing balanced coverage of all 4 fault classes.
+        for i in (1..bag.len()).rev() {
+            let j = rng.random_range(0..=i);
+            bag.swap(i, j);
+        }
+        *cursor = 0;
+    }
+    let kind = bag[*cursor];
+    *cursor += 1;
+    kind
+}
+
+fn schedule_next_chaos_fault(
+    clock: &VirtualClock,
+    rng: &mut ChaCha8Rng,
+    min_interval_ms: u64,
+    max_interval_ms: u64,
+    bag: &mut [FaultKind; 4],
+    cursor: &mut usize,
+) {
+    let interval = rng.random_range(min_interval_ms..=max_interval_ms);
+    let mid_hold_offset = rng.random_range(1u64..=190);
+    let trigger_at = clock
+        .now_ms()
+        .saturating_add(interval)
+        .saturating_add(mid_hold_offset);
+    let kind = next_chaos_fault_kind(rng, bag, cursor);
+    clock.schedule_fault(trigger_at, kind);
+}
+
 /// Executes a seeded deterministic chaos soak across the configured virtual-clock duration.
 pub fn run_chaos_soak(soak: SoakConfig) -> Result<SoakReport, SimError> {
+    if soak.duration_ms == 0 || soak.duration_ms > MAX_SIM_DURATION_MS {
+        return Err(SimError::InvalidDuration {
+            requested_ms: soak.duration_ms,
+            max_ms: MAX_SIM_DURATION_MS,
+        });
+    }
+    if soak.max_ticks == 0 || soak.max_ticks > MAX_SIM_TICKS {
+        return Err(SimError::InvalidMaxTicks {
+            requested: soak.max_ticks,
+            max_ticks: MAX_SIM_TICKS,
+        });
+    }
+
+    let min_interval = soak.fault_interval_min_ms.max(1);
+    let max_interval = soak.fault_interval_max_ms.max(min_interval);
+
+    let mut rng = ChaCha8Rng::seed_from_u64(soak.seed);
+    let clock = Arc::new(VirtualClock::new(0));
+    let initial_driver = RecordingInputDriver::new_streaming(Arc::clone(&clock));
+    let recorder = initial_driver.handle();
+    let initial_wm = MockWindowManager::new();
+    let window = initial_wm.handle();
+
+    let mut runner = build_runner_from_parts(
+        Arc::clone(&clock),
+        initial_driver,
+        initial_wm,
+        soak.config.clone(),
+    )?;
+    runner.start()?;
+
+    let mut fault_bag = [
+        FaultKind::Stop,
+        FaultKind::Pause,
+        FaultKind::FocusLost,
+        FaultKind::SimulatedPanic,
+    ];
+    let mut bag_cursor = fault_bag.len(); // trigger deterministic shuffle on first draw
+    schedule_next_chaos_fault(
+        &clock,
+        &mut rng,
+        min_interval,
+        max_interval,
+        &mut fault_bag,
+        &mut bag_cursor,
+    );
+
+    let mut total_ticks: u64 = 0;
+    let mut fault_counts = FaultCounts::default();
+
+    while clock.now_ms() < soak.duration_ms && total_ticks < soak.max_ticks {
+        let tick_attempt = panic::catch_unwind(AssertUnwindSafe(move || {
+            let result = runner.tick();
+            (runner, result)
+        }));
+        total_ticks = total_ticks.saturating_add(1);
+
+        match tick_attempt {
+            Err(_panic_payload) => {
+                // `runner` was owned by the unwinding closure, so `SafeInputController::drop()`
+                // has already executed during the stack unwind.
+                fault_counts.simulated_panic = fault_counts.simulated_panic.saturating_add(1);
+                let held_after_panic = recorder.held_count();
+                if held_after_panic != 0 {
+                    return Err(SimError::SoakInvariantViolation {
+                        seed: soak.seed,
+                        virtual_ms: clock.now_ms(),
+                        detail: format!(
+                            "held_count={held_after_panic} remained non-zero after caught SimulatedPanic unwind"
+                        ),
+                    });
+                }
+
+                clock.clear_faults();
+                clock.advance_ms(50);
+                let fresh_driver =
+                    RecordingInputDriver::from_handle(Arc::clone(&clock), recorder.clone());
+                let fresh_wm = MockWindowManager::from_handle(window.clone());
+                runner = build_runner_from_parts(
+                    Arc::clone(&clock),
+                    fresh_driver,
+                    fresh_wm,
+                    soak.config.clone(),
+                )?;
+                runner.start()?;
+                schedule_next_chaos_fault(
+                    &clock,
+                    &mut rng,
+                    min_interval,
+                    max_interval,
+                    &mut fault_bag,
+                    &mut bag_cursor,
+                );
+            }
+            Ok((returned_runner, Err(engine_err))) => {
+                let _ = returned_runner;
+                return Err(SimError::Engine(engine_err));
+            }
+            Ok((returned_runner, Ok(report))) => {
+                runner = returned_runner;
+                if let StepOutcome::Interrupted(state) = report.step_outcome {
+                    let held_now = recorder.held_count();
+                    if held_now != 0 || report.snapshot.held_key_count != 0 {
+                        return Err(SimError::SoakInvariantViolation {
+                            seed: soak.seed,
+                            virtual_ms: clock.now_ms(),
+                            detail: format!(
+                                "held_count={held_now}, snapshot.held_key_count={} after {state:?} interruption",
+                                report.snapshot.held_key_count
+                            ),
+                        });
+                    }
+
+                    match state {
+                        SignalState::Stopped => {
+                            fault_counts.stop = fault_counts.stop.saturating_add(1);
+                            clock.advance_ms(100);
+                            if runner.lifecycle() != LifecycleState::Idle {
+                                return Err(SimError::SoakInvariantViolation {
+                                    seed: soak.seed,
+                                    virtual_ms: clock.now_ms(),
+                                    detail: format!(
+                                        "expected LifecycleState::Idle after Stop, got {:?}",
+                                        runner.lifecycle()
+                                    ),
+                                });
+                            }
+                            runner.start()?;
+                            schedule_next_chaos_fault(
+                                &clock,
+                                &mut rng,
+                                min_interval,
+                                max_interval,
+                                &mut fault_bag,
+                                &mut bag_cursor,
+                            );
+                        }
+                        SignalState::Paused => {
+                            fault_counts.pause = fault_counts.pause.saturating_add(1);
+                            clock.advance_ms(150);
+                            if runner.lifecycle() == LifecycleState::Paused {
+                                runner.resume()?;
+                            }
+                            schedule_next_chaos_fault(
+                                &clock,
+                                &mut rng,
+                                min_interval,
+                                max_interval,
+                                &mut fault_bag,
+                                &mut bag_cursor,
+                            );
+                        }
+                        SignalState::FocusLost => {
+                            fault_counts.focus_loss = fault_counts.focus_loss.saturating_add(1);
+                            window.set_foreground(false);
+                            let events_before = recorder.total_events();
+                            let _ = runner.tick()?;
+                            if recorder.total_events() != events_before || recorder.held_count() != 0
+                            {
+                                return Err(SimError::SoakInvariantViolation {
+                                    seed: soak.seed,
+                                    virtual_ms: clock.now_ms(),
+                                    detail: format!(
+                                        "input leaked during unfocused tick (events {} -> {}, held={})",
+                                        events_before,
+                                        recorder.total_events(),
+                                        recorder.held_count()
+                                    ),
+                                });
+                            }
+                            window.set_foreground(true);
+                            clock.advance_ms(100);
+                            if runner.lifecycle() == LifecycleState::Paused {
+                                runner.resume()?;
+                            }
+                            schedule_next_chaos_fault(
+                                &clock,
+                                &mut rng,
+                                min_interval,
+                                max_interval,
+                                &mut fault_bag,
+                                &mut bag_cursor,
+                            );
+                        }
+                        SignalState::Running => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = runner.stop();
+    let final_held_keys = recorder.held_count();
+    if final_held_keys != 0 {
+        return Err(SimError::SoakInvariantViolation {
+            seed: soak.seed,
+            virtual_ms: clock.now_ms(),
+            detail: format!("held_count={final_held_keys} remained after final stop"),
+        });
+    }
+
     Ok(SoakReport {
         seed: soak.seed,
         target_duration_ms: soak.duration_ms,
-        final_virtual_ms: 0,
-        tick_count: 0,
-        total_events: 0,
-        final_held_keys: 0,
-        peak_held_keys: 0,
+        final_virtual_ms: clock.now_ms(),
+        tick_count: total_ticks,
+        total_events: recorder.total_events(),
+        final_held_keys,
+        peak_held_keys: recorder.peak_held_count(),
         stuck_key_violations: 0,
-        fault_counts: FaultCounts::default(),
-        trace_sha256: String::new(),
+        fault_counts,
+        trace_sha256: recorder.trace_sha256(),
     })
 }
 
