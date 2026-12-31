@@ -566,7 +566,14 @@ fn engine_runner_drives_stub_vision_and_stub_gather_strategy() {
         assert_eq!(report.snapshot.phase, GameplayPhase::Gathering);
         assert_eq!(report.snapshot.tick_count, (idx + 1) as u64);
         assert_eq!(report.snapshot.held_key_count, 0);
-        assert_eq!(report.snapshot.active_strategy_id, "stub.gather.v1");
+        assert_eq!(
+            report.snapshot.active_strategy_id,
+            prism_protocol::DEFAULT_GATHER_STRATEGY_ID
+        );
+        assert_eq!(
+            StubGatherStrategy::new().id(),
+            prism_protocol::DEFAULT_GATHER_STRATEGY_ID
+        );
         assert!(report.snapshot.dry_run);
         assert!(handle.held_keys_is_empty());
     }

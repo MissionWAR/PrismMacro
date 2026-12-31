@@ -18,7 +18,7 @@ fn protocol_constants_match_locked_contract() {
     assert_eq!(MAX_LOG_ENTRIES, 500);
     assert_eq!(CURRENT_CONFIG_SCHEMA_VERSION, 1);
     assert_eq!(DEFAULT_PROFILE_NAME, "default");
-    assert_eq!(DEFAULT_GATHER_STRATEGY_ID, "stub-gather-v1");
+    assert_eq!(DEFAULT_GATHER_STRATEGY_ID, "stub.gather.v1");
     assert_eq!(
         GENERATED_TS_FILENAMES,
         &[
@@ -48,7 +48,7 @@ fn engine_snapshot_camelcase_json_wire_contract() {
     assert_eq!(idle_dry.tick_count, 0);
     assert_eq!(idle_dry.held_key_count, 0);
     assert_eq!(idle_dry.active_profile, "default");
-    assert_eq!(idle_dry.active_strategy_id, "stub-gather-v1");
+    assert_eq!(idle_dry.active_strategy_id, "stub.gather.v1");
 
     let idle_live = EngineSnapshot::idle(RunMode::Live, "farm");
     assert!(!idle_live.dry_run);
@@ -64,7 +64,7 @@ fn engine_snapshot_camelcase_json_wire_contract() {
         tick_count: 99,
         held_key_count: 2,
         active_profile: "pine".to_owned(),
-        active_strategy_id: "stub-gather-v1".to_owned(),
+        active_strategy_id: "stub.gather.v1".to_owned(),
     };
 
     let json_value = serde_json::to_value(&active).expect("serialize EngineSnapshot");
@@ -85,7 +85,7 @@ fn engine_snapshot_camelcase_json_wire_contract() {
     );
     assert_eq!(
         obj.get("activeStrategyId").and_then(|v| v.as_str()),
-        Some("stub-gather-v1")
+        Some("stub.gather.v1")
     );
     assert!(obj.get("run_mode").is_none(), "expected camelCase keys");
 
@@ -186,7 +186,7 @@ fn app_config_json_and_toml_forward_compatible_contract() {
     assert_eq!(defaults.profile_name, "default");
     assert_eq!(defaults.base_movespeed, 28.0);
     assert_eq!(defaults.hive_slot, None);
-    assert_eq!(defaults.gather_strategy_id, "stub-gather-v1");
+    assert_eq!(defaults.gather_strategy_id, "stub.gather.v1");
     assert!(defaults.auto_pause_on_focus_loss);
     assert_eq!(defaults.max_log_entries, 500);
 
@@ -195,7 +195,7 @@ fn app_config_json_and_toml_forward_compatible_contract() {
         profile_name: "pine-tree".to_owned(),
         base_movespeed: 31.5,
         hive_slot: Some(3),
-        gather_strategy_id: "stub-gather-v1".to_owned(),
+        gather_strategy_id: "stub.gather.v1".to_owned(),
         auto_pause_on_focus_loss: false,
         max_log_entries: 250,
     };

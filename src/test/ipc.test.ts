@@ -54,7 +54,7 @@ function makeSnapshot(overrides: Partial<EngineSnapshot> = {}): EngineSnapshot {
     tickCount: 0,
     heldKeyCount: 0,
     activeProfile: "default",
-    activeStrategyId: "stub-gather-v1",
+    activeStrategyId: "stub.gather.v1",
     ...overrides,
   };
 }
@@ -75,7 +75,7 @@ function makeAppConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     profileName: "default",
     baseMovespeed: 28,
     hiveSlot: 3,
-    gatherStrategyId: "stub-gather-v1",
+    gatherStrategyId: "stub.gather.v1",
     autoPauseOnFocusLoss: true,
     maxLogEntries: 500,
     ...overrides,

@@ -29,7 +29,7 @@ pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_PROFILE_NAME: &str = "default";
 
 /// Default v1 lightweight gather strategy plugin identifier.
-pub const DEFAULT_GATHER_STRATEGY_ID: &str = "stub-gather-v1";
+pub const DEFAULT_GATHER_STRATEGY_ID: &str = "stub.gather.v1";
 
 /// Sorted canonical list of all `ts-rs` TypeScript files committed under `src/types/generated/`.
 pub const GENERATED_TS_FILENAMES: &[&str] = &[
