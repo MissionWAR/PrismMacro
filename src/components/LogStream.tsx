@@ -29,12 +29,12 @@ export interface LogStreamProps {
 
 function severityBadgeVariant(
   level: LogLevel,
-): "default" | "secondary" | "destructive" | "outline" {
+): "secondary" | "destructive" | "outline" {
   switch (level) {
     case "Error":
       return "destructive";
     case "Warn":
-      return "default";
+      return "outline";
     case "Info":
       return "secondary";
     case "Debug":

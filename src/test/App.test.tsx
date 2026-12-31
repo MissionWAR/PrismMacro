@@ -393,7 +393,9 @@ describe("Prism Macro desktop shell", () => {
     const logList = screen.getByRole("list", { name: "Live log entries" });
     expect(within(logList).getAllByRole("listitem")).toHaveLength(1);
     expect(within(logList).getByText("00:01.500")).toHaveClass("tabular-nums");
-    expect(within(logList).getByText("Warn")).toBeInTheDocument();
+    const warnBadge = within(logList).getByText("Warn");
+    expect(warnBadge).toBeInTheDocument();
+    expect(warnBadge).not.toHaveClass("bg-primary");
     expect(within(logList).getByText("prism_core::input")).toBeInTheDocument();
     expect(within(logList).getByText("Log entry #0")).toBeInTheDocument();
 
