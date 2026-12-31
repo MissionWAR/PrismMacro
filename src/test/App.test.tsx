@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { Profiler } from "react";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { emit } from "@tauri-apps/api/event";
@@ -5,7 +8,9 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { App } from "@/App";
-import { formatVirtualMs } from "@/components/StatusSummary";
+import { ControlBar } from "@/components/ControlBar";
+import { SidebarNav } from "@/components/SidebarNav";
+import { StatusSummary, formatVirtualMs } from "@/components/StatusSummary";
 import { EVENT_LOG, EVENT_SNAPSHOT, MAX_LOG_ENTRIES } from "@/lib/ipc";
 import { NAV_SECTIONS, useMacroStore } from "@/store/macroStore";
 import type { EngineSnapshot } from "@/types/generated/EngineSnapshot";
@@ -464,5 +469,380 @@ describe("Prism Macro desktop shell", () => {
     // T-01-15: zero injected DOM elements from untrusted backend strings
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector("script")).toBeNull();
+  });
+
+  it("renders IpcErrorAlert with escaped details, accessible dismiss, and omits details when null", async () => {
+    const user = userEvent.setup();
+    let startAttempts = 0;
+
+    mockIPC(
+      (cmd) => {
+        if (cmd === "get_snapshot") {
+          return makeSnapshot({ lifecycle: "Idle" });
+        }
+        if (cmd === "start_macro") {
+          startAttempts += 1;
+          if (startAttempts === 1) {
+            return Promise.reject({
+              code: "INVALID_STATE",
+              message: "Macro is already running.",
+              details: "lifecycle=Running <script>x</script>",
+            });
+          }
+          return Promise.reject({
+            code: "BACKEND_UNAVAILABLE",
+            message: "Backend IPC disconnected.",
+            details: null,
+          });
+        }
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+
+    const { container } = render(<App />);
+
+    const header = screen.getByRole("banner");
+    await waitFor(() => {
+      expect(
+        within(header).getByRole("button", { name: "Start Macro" }),
+      ).toBeEnabled();
+    });
+
+    await user.click(within(header).getByRole("button", { name: "Start Macro" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveAttribute("aria-live", "polite");
+    expect(
+      within(alert).getByText("INVALID_STATE: Macro is already running."),
+    ).toBeInTheDocument();
+    expect(
+      within(alert).getByText(
+        "Check that the Prism Macro backend is running, then retry the action.",
+      ),
+    ).toBeInTheDocument();
+    const detailsEl = within(alert).getByTestId("ipc-error-details");
+    expect(detailsEl).toHaveTextContent("lifecycle=Running <script>x</script>");
+    expect(container.querySelector("script")).toBeNull();
+
+    await user.click(
+      within(alert).getByRole("button", { name: "Dismiss error alert" }),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Subsequent error with details: null omits the details element cleanly
+    await user.click(within(header).getByRole("button", { name: "Start Macro" }));
+    const secondAlert = await screen.findByRole("alert");
+    expect(
+      within(secondAlert).getByText(
+        "BACKEND_UNAVAILABLE: Backend IPC disconnected.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(secondAlert).queryByTestId("ipc-error-details"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders DeferredSectionCard across all 5 deferred Phase 7 sections while keeping ControlBar live", async () => {
+    const user = userEvent.setup();
+    const invoked: string[] = [];
+
+    mockIPC(
+      (cmd) => {
+        invoked.push(cmd);
+        if (cmd === "get_snapshot") {
+          return makeSnapshot({ lifecycle: "Idle" });
+        }
+        if (cmd === "start_macro") {
+          return makeSnapshot({ lifecycle: "Running", phase: "Gathering" });
+        }
+        return makeSnapshot();
+      },
+      { shouldMockEvents: true },
+    );
+
+    render(<App />);
+
+    const header = screen.getByRole("banner");
+    await waitFor(() => {
+      expect(
+        within(header).getByRole("button", { name: "Start Macro" }),
+      ).toBeEnabled();
+    });
+
+    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+    const deferredSections = [
+      "Gather",
+      "Quests",
+      "Recovery",
+      "Calibration",
+      "Settings",
+    ] as const;
+
+    for (const section of deferredSections) {
+      await user.click(within(nav).getByRole("button", { name: section }));
+      expect(
+        screen.getByText(`${section} controls are planned for Phase 7`),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "This workspace shell verifies navigation and live IPC status. Return to Dashboard or Logs to run and inspect dry-run sessions.",
+        ),
+      ).toBeInTheDocument();
+    }
+
+    // Top transport bar remains live on deferred sections
+    await user.click(within(header).getByRole("button", { name: "Start Macro" }));
+    expect(invoked).toContain("start_macro");
+
+    await user.click(
+      screen.getByRole("button", { name: "Return to Dashboard" }),
+    );
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Dashboard" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Engine Snapshot")).toBeInTheDocument();
+
+    // Also verify quick navigation to Logs
+    await user.click(within(nav).getByRole("button", { name: "Gather" }));
+    await user.click(screen.getByRole("button", { name: "Open Logs" }));
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Logs" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Live Log Stream")).toBeInTheDocument();
+  });
+
+  it("handles long unspaced strings cleanly with min-w-0, truncate, break-words, and root overflow-x-hidden", async () => {
+    const longProfile = "p".repeat(64);
+    const longTarget = "prism_core::" + "segment_".repeat(36);
+    const longMessage = "M".repeat(300);
+    const longDetails = "D".repeat(300);
+
+    mockIPC(
+      (cmd) =>
+        cmd === "get_snapshot"
+          ? makeSnapshot({ lifecycle: "Running", activeProfile: longProfile })
+          : null,
+      { shouldMockEvents: true },
+    );
+
+    const { container } = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(`Profile: ${longProfile}`)).toBeInTheDocument();
+    });
+
+    const shellRoot = container.firstElementChild;
+    expect(shellRoot).not.toBeNull();
+    expect(shellRoot).toHaveClass("overflow-x-hidden");
+
+    const profileEl = screen.getByText(`Profile: ${longProfile}`);
+    expect(profileEl).toHaveClass("truncate", "min-w-0");
+
+    await act(async () => {
+      await emit(
+        EVENT_LOG,
+        makeLogEvent({
+          timestampMs: 500,
+          level: "Info",
+          target: longTarget,
+          message: longMessage,
+        }),
+      );
+      useMacroStore.getState().setError({
+        code: "INTERNAL_ERROR",
+        message: "Long error payload",
+        details: longDetails,
+      });
+    });
+
+    const targetEl = screen.getByText(longTarget);
+    expect(targetEl).toHaveClass("truncate");
+
+    const messageEl = screen.getByText(longMessage);
+    expect(messageEl).toHaveClass("min-w-0", "break-words");
+
+    const detailsEl = screen.getByTestId("ipc-error-details");
+    expect(detailsEl).toHaveTextContent(longDetails);
+    expect(detailsEl).toHaveClass("break-words");
+
+    // 4-column telemetry grid stays intact
+    const summaryCard = screen
+      .getByText("Engine Snapshot")
+      .closest('[data-slot="card"]');
+    expect(summaryCard).not.toBeNull();
+    expect(
+      within(summaryCard as HTMLElement).getByText("Lifecycle"),
+    ).toBeInTheDocument();
+    expect(
+      within(summaryCard as HTMLElement).getByText("Phase"),
+    ).toBeInTheDocument();
+    expect(
+      within(summaryCard as HTMLElement).getByText("Virtual Time"),
+    ).toBeInTheDocument();
+    expect(
+      within(summaryCard as HTMLElement).getByText("Ticks"),
+    ).toBeInTheDocument();
+  });
+
+  it("isolates SidebarNav and ControlBar with 0 extra re-renders across 10 Hz prism://snapshot ticks", async () => {
+    let sidebarRenders = 0;
+    let controlBarRenders = 0;
+    let summaryRenders = 0;
+
+    mockIPC(
+      (cmd) =>
+        cmd === "get_snapshot"
+          ? makeSnapshot({
+              lifecycle: "Running",
+              phase: "Gathering",
+              dryRun: true,
+              activeProfile: "default",
+              virtualMs: 100,
+              tickCount: 1,
+            })
+          : null,
+      { shouldMockEvents: true },
+    );
+
+    const disconnect = useMacroStore.getState().connectBackend();
+    try {
+      render(
+        <div>
+          <Profiler
+            id="sidebar"
+            onRender={() => {
+              sidebarRenders += 1;
+            }}
+          >
+            <SidebarNav />
+          </Profiler>
+          <Profiler
+            id="control-bar"
+            onRender={() => {
+              controlBarRenders += 1;
+            }}
+          >
+            <ControlBar />
+          </Profiler>
+          <Profiler
+            id="status-summary"
+            onRender={() => {
+              summaryRenders += 1;
+            }}
+          >
+            <StatusSummary />
+          </Profiler>
+        </div>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText("00:00.100")).toBeInTheDocument();
+      });
+
+      // Emit tick 1 to confirm steady-state baseline, then reset counters for ticks 2..10
+      await act(async () => {
+        await emit(
+          EVENT_SNAPSHOT,
+          makeSnapshot({
+            lifecycle: "Running",
+            phase: "Gathering",
+            dryRun: true,
+            activeProfile: "default",
+            virtualMs: 100,
+            tickCount: 1,
+          }),
+        );
+      });
+
+      const baselineSidebar = sidebarRenders;
+      const baselineControl = controlBarRenders;
+      const baselineSummary = summaryRenders;
+
+      for (let tick = 2; tick <= 10; tick += 1) {
+        await act(async () => {
+          await emit(
+            EVENT_SNAPSHOT,
+            makeSnapshot({
+              lifecycle: "Running",
+              phase: "Gathering",
+              dryRun: true,
+              activeProfile: "default",
+              virtualMs: tick * 100,
+              tickCount: tick,
+            }),
+          );
+        });
+      }
+
+      expect(screen.getByText("00:01.000")).toBeInTheDocument();
+      expect(screen.getByText("10")).toBeInTheDocument();
+      expect(summaryRenders).toBeGreaterThan(baselineSummary);
+      expect(sidebarRenders - baselineSidebar).toBe(0);
+      expect(controlBarRenders - baselineControl).toBe(0);
+    } finally {
+      disconnect();
+    }
+  });
+
+  it("enforces static shadcn Base UI, semantic-token, IPC-boundary, and XSS-hygiene compliance across all shell files", () => {
+    const shellFiles = [
+      "src/main.tsx",
+      "src/App.tsx",
+      "src/components/SidebarNav.tsx",
+      "src/components/ControlBar.tsx",
+      "src/components/StatusSummary.tsx",
+      "src/components/LogStream.tsx",
+      "src/components/IpcErrorAlert.tsx",
+      "src/components/DeferredSectionCard.tsx",
+    ];
+
+    const rawPaletteRegex =
+      /\b(?:bg|text|border|ring|fill|stroke)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}\b/;
+    const hexColorRegex = /#[0-9a-fA-F]{3,8}\b/;
+    const darkOverrideRegex = /\bdark:/;
+    const spaceHelperRegex = /\bspace-[xy]-/;
+
+    for (const relPath of shellFiles) {
+      const absPath = resolve(process.cwd(), relPath);
+      const source = readFileSync(absPath, "utf8");
+
+      // (a) Zero direct @tauri-apps/api imports in UI files (D-15)
+      expect(source, `${relPath} must not import @tauri-apps/api`).not.toMatch(
+        /@tauri-apps\/api/,
+      );
+
+      // (b) shadcn Base UI & semantic styling rules (D-16)
+      expect(source, `${relPath} must not use Radix asChild`).not.toMatch(
+        /\basChild\b/,
+      );
+      expect(source, `${relPath} must not use space-x-/space-y-`).not.toMatch(
+        spaceHelperRegex,
+      );
+      expect(
+        source,
+        `${relPath} must not use raw Tailwind palette color classes`,
+      ).not.toMatch(rawPaletteRegex);
+      expect(
+        source,
+        `${relPath} must not use hardcoded hex colors`,
+      ).not.toMatch(hexColorRegex);
+      expect(
+        source,
+        `${relPath} must not use manual dark: overrides`,
+      ).not.toMatch(darkOverrideRegex);
+
+      // (c) XSS hygiene (T-01-15)
+      expect(
+        source,
+        `${relPath} must not use dangerouslySetInnerHTML`,
+      ).not.toMatch(/dangerouslySetInnerHTML/);
+      expect(source, `${relPath} must not assign innerHTML`).not.toMatch(
+        /\.innerHTML\b/,
+      );
+      expect(source, `${relPath} must not embed javascript: URIs`).not.toMatch(
+        /javascript:/i,
+      );
+    }
   });
 });
