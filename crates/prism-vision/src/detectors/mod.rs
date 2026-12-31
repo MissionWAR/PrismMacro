@@ -2,12 +2,17 @@
 
 pub mod anchors;
 pub mod death;
+pub mod disconnect;
 pub mod haste;
 pub mod hive;
 pub mod pollen;
 
 pub use anchors::{AnchorDetectionResult, detect_hud_anchors_and_hygiene};
 pub use death::{DeathDetectionResult, detect_character_death};
+pub use disconnect::{
+    DisconnectDetectionResult, classify_disconnect_text, detect_disconnect_modal,
+    detect_disconnect_modal_geometry,
+};
 pub use haste::{HasteDetectionResult, detect_haste_stacks};
 pub use hive::{
     HiveBalloonDetection, HivePromptDetection, detect_hive_balloon, detect_hive_prompt,
