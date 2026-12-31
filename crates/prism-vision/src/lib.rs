@@ -1,15 +1,18 @@
 //! Pure OS-agnostic perception types, frame validation, and vision pipeline traits.
 
 pub mod color;
+pub mod debounce;
 pub mod detectors;
 pub mod ocr;
 pub mod profile;
 pub mod viewport;
 
 pub use color::Hsv;
+pub use debounce::{DEFAULT_BAG_FULL_THRESHOLD_PCT, DebounceConfig, DebouncedVisionPipeline};
 pub use detectors::{
-    AnchorDetectionResult, DefaultVisionPipeline, HiveBalloonDetection, HivePromptDetection,
-    PollenDetectionResult,
+    AnchorDetectionResult, DeathDetectionResult, DefaultVisionPipeline, DisconnectDetectionResult,
+    HasteDetectionResult, HiveBalloonDetection, HivePromptDetection, PollenDetectionResult,
+    classify_disconnect_text,
 };
 pub use ocr::{
     NormalizedObjective, OcrModelPaths, OcrsRecognizer, PreprocessConfig, ProgressCounts,
