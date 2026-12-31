@@ -72,14 +72,17 @@ impl StubTextRecognizer {
 
     /// Returns the total number of [`TextRecognizer::recognize_lines`] invocations so far.
     pub fn call_count(&self) -> usize {
-        let _ = (&self.lines, &self.error, &self.calls, Ordering::SeqCst);
-        0
+        self.calls.load(Ordering::SeqCst)
     }
 }
 
 impl TextRecognizer for StubTextRecognizer {
     fn recognize_lines(&self, _image: &RgbImage) -> Result<Vec<RecognizedLine>, VisionError> {
-        Err(VisionError::OcrFailed("unimplemented"))
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(err) = &self.error {
+            return Err(err.clone());
+        }
+        Ok(self.lines.clone())
     }
 }
 

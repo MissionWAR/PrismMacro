@@ -1,11 +1,14 @@
 //! Hardened, symlink-safe, bounded, zero-TOCTOU SHA-256 `.rten` model loader and lazy engine.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ocrs::OcrEngine;
+use ocrs::{OcrEngine, OcrEngineParams};
 use rten::Model;
+use sha2::{Digest, Sha256};
 
 use crate::VisionError;
 
@@ -50,23 +53,67 @@ impl OcrModelPaths {
 }
 
 /// Computes the 64-character lowercase hexadecimal SHA-256 digest of `bytes`.
-pub fn sha256_hex(_bytes: &[u8]) -> String {
-    String::new()
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Reads an external `.rten` file once into memory with symlink rejection, `32 MiB` ceiling,
 /// and pinned SHA-256 verification before returning the exact verified bytes (`T-02-07`, `T-02-08`).
 pub fn read_verified_model_bytes(
-    _path: &Path,
-    _expected_sha256: &str,
+    path: &Path,
+    expected_sha256: &str,
 ) -> Result<Vec<u8>, VisionError> {
-    Err(VisionError::OcrFailed("unimplemented"))
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            VisionError::ModelLoadFailed("not_found")
+        } else {
+            VisionError::ModelLoadFailed("metadata")
+        }
+    })?;
+
+    if meta.file_type().is_symlink() {
+        return Err(VisionError::ModelLoadFailed("symlink_rejected"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(VisionError::ModelLoadFailed("not_regular_file"));
+    }
+    if meta.len() == 0 {
+        return Err(VisionError::ModelLoadFailed("empty_file"));
+    }
+    if meta.len() > MAX_MODEL_FILE_BYTES {
+        return Err(VisionError::ModelLoadFailed("file_too_large"));
+    }
+
+    let file = File::open(path).map_err(|_| VisionError::ModelLoadFailed("open"))?;
+    let initial_cap = usize::try_from(meta.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(MAX_MODEL_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| VisionError::ModelLoadFailed("read"))?;
+
+    if bytes.is_empty() {
+        return Err(VisionError::ModelLoadFailed("empty_file"));
+    }
+    if bytes.len() as u64 > MAX_MODEL_FILE_BYTES {
+        return Err(VisionError::ModelLoadFailed("file_too_large"));
+    }
+
+    if sha256_hex(&bytes) != expected_sha256 {
+        return Err(VisionError::ModelIntegrityMismatch);
+    }
+
+    Ok(bytes)
 }
 
 /// Reads, verifies, and deserializes an external `.rten` model from the exact verified byte buffer.
 pub fn load_verified_rten_model(path: &Path, expected_sha256: &str) -> Result<Model, VisionError> {
-    let _ = (path, expected_sha256);
-    Err(VisionError::OcrFailed("unimplemented"))
+    let bytes = read_verified_model_bytes(path, expected_sha256)?;
+    Model::load(bytes).map_err(|_| VisionError::ModelLoadFailed("rten_parse"))
 }
 
 /// Lazy `OnceLock`-backed holder for [`OcrEngine`] so construction performs zero disk IO (`D-06`).
@@ -111,7 +158,25 @@ impl LazyOcrEngine {
 
     /// Loads and caches the verified `OcrEngine` on first call, returning the cached instance thereafter.
     pub fn get_or_load(&self) -> Result<&OcrEngine, VisionError> {
-        Err(VisionError::OcrFailed("unimplemented"))
+        self.engine
+            .get_or_init(|| {
+                let det = load_verified_rten_model(
+                    &self.paths.detection_path,
+                    DETECTION_MODEL_SHA256,
+                )?;
+                let rec = load_verified_rten_model(
+                    &self.paths.recognition_path,
+                    RECOGNITION_MODEL_SHA256,
+                )?;
+                let params = OcrEngineParams {
+                    detection_model: Some(det),
+                    recognition_model: Some(rec),
+                    ..OcrEngineParams::default()
+                };
+                OcrEngine::new(params).map_err(|_| VisionError::OcrFailed("engine_init"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
