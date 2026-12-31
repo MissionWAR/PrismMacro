@@ -1,9 +1,9 @@
 ---
 phase: "01"
 slug: "workspace-foundation-external-safety-boundary-offline-test-h"
-status: draft
+status: verified
 # threats_open = count of OPEN threats at or above workflow.security_block_on severity (the blocking gate)
-threats_open: 1
+threats_open: 0
 asvs_level: 2
 block_on: medium
 created: "2026-12-31"
@@ -41,7 +41,7 @@ created: "2026-12-31"
 | T-01-07 | Information Disclosure / Tampering | `crates/prism-protocol/src/lib.rs`, `crates/prism-protocol/Cargo.toml` | medium | mitigate | `crates/prism-protocol/src/lib.rs:117-176,243-256` defines structured `IpcError` with 8 `SCREAMING_SNAKE_CASE` codes and `#[serde(deny_unknown_fields)]` on `MacroCommand`; `crates/prism-protocol/Cargo.toml:8-11` depends strictly on `serde`, `thiserror`, `ts-rs`; tested in `protocol_contract.rs:94-137,227-266`. | closed |
 | T-01-08 | Denial of Service / Tampering | `crates/prism-core/src/input.rs` (`SafeInputController`) | high | mitigate | `crates/prism-core/src/input.rs:24-251` keeps `driver: I` private, maintains deduplicated LIFO `held_keys`/`held_buttons` ledgers, routes waits via `Clock::sleep_interruptible`, drains all inputs unconditionally on driver error, and invokes `release_all_held()` in `impl Drop`; verified across `Stop`/`Pause`/`FocusLost` and `catch_unwind` in `safe_input.rs:254-586`. | closed |
 | T-01-09 | Tampering / Denial of Service | `crates/prism-core/src/input.rs`, `crates/prism-core/src/engine.rs` | medium | mitigate | `crates/prism-core/src/engine.rs:163-171` checks `strategy.api_version() == PLUGIN_API_VERSION`; `crates/prism-core/src/input.rs:200-217` clamps durations to `MAX_STRATEGY_STEP_MS` (`500ms`); `crates/prism-core/src/engine.rs:348-389` enforces fail-closed `find_game_window()` + `is_foreground()` checks before any capture/input; verified in `engine_runner.rs:417-439,586-636`. | closed |
-| T-01-10 | Information Disclosure / Tampering | `crates/prism-core/src/engine.rs`, `crates/prism-core/Cargo.toml` | medium | mitigate | **ASVS L2 Gap:** `crates/prism-core/Cargo.toml:8-19` isolates pure deps and inherits workspace lints, but `From<EngineError> for IpcError` (`crates/prism-core/src/engine.rs:78-99`) passes raw `cause.to_string()` verbatim into `IpcError.details` for `Capture`, `Window`, `Vision`, and `Input` variants (which carry arbitrary `String` payloads and render directly in `src/components/IpcErrorAlert.tsx:31-38`). `crates/prism-core/tests/engine_runner.rs:853-916` checks `ipc.message` only and omits assertions on `ipc.details`. | open |
+| T-01-10 | Information Disclosure / Tampering | `crates/prism-core/src/engine.rs`, `crates/prism-core/Cargo.toml` | medium | mitigate | `From<EngineError> for IpcError` (`engine.rs:60-151`, commit `038378a`) exhaustively maps all 6 `EngineError` variants to safe static diagnostic tags / bounded numeric fields (`capture_error_detail`, `window_error_detail`, `vision_error_detail`, `input_error_detail`, `sanitize_strategy_id`) with zero raw OS paths or panic traces across both `message` and `details`; zero bypasses in `src-tauri/src/supervisor.rs:282-310`; `crates/prism-core/Cargo.toml:8-19` retains pure deps + `[lints] workspace = true`; verified across 15 cases asserting both `ipc.message` and `ipc.details` in `crates/prism-core/tests/engine_runner.rs:845-985`. | closed |
 | T-01-11 | Tampering / Information Disclosure | `src/lib/ipc.ts` | medium | mitigate | `@tauri-apps/api/core` and `@tauri-apps/api/event` imports are confined to `src/lib/ipc.ts:1-2` (asserted in `ipc.test.ts:846-867`, `App.test.tsx:813-815`); `normalizeIpcError` (`src/lib/ipc.ts:22-31,81-179`) enforces the 8-value `IPC_ERROR_CODES` allowlist and sanitizes rejections; `validateProfileName` (`src/lib/ipc.ts:18,181-190,260-282`) enforces `/^[A-Za-z0-9_-]{1,64}$/` before `load_profile`/`save_profile`. | closed |
 | T-01-12 | Denial of Service | `src/store/macroStore.ts`, `src/lib/ipc.ts` | medium | mitigate | `src/store/macroStore.ts:69-74,193-246,251-269` caps logs at `MAX_LOG_ENTRIES = 500` (FIFO), guards `connectBackend()` with a StrictMode `disposed` flag, and exports atomic selectors; `src/lib/ipc.ts:192-222,285-305` validates `onSnapshot`/`onLog` payload shapes and finite numbers; verified in `ipc.test.ts:482-590,703-844`. | closed |
 | T-01-13 | Tampering / Information Disclosure | `crates/prism-core/src/config.rs` | high | mitigate | `crates/prism-core/src/config.rs:64-222,412-439,555-586` enforces `^[A-Za-z0-9_-]{1,64}$`, rejects Windows DOS reserved names (`CON`..`LPT9`), verifies parent/filename containment, checks `fs::symlink_metadata` before every read/write/delete, enforces 1 MiB cap via metadata + `File::take`, and strips all raw host paths from `ConfigError -> IpcError` (`message` and `details`); verified in `config_store.rs:14-83,644-797`. | closed |
@@ -64,22 +64,6 @@ created: "2026-12-31"
 
 ---
 
-## Open Blocking Findings (Remediation Required)
-
-### T-01-10 — Unsanitized `EngineError` details leak across IPC boundary (`medium`, blocking)
-
-- **Trust Boundary:** `prism-core` (`EngineError`) -> `prism-protocol` (`IpcError`) -> WebView UI (`src/components/IpcErrorAlert.tsx`)
-- **Evidence:**
-  - `crates/prism-core/src/engine.rs:78-99` attaches raw `cause.to_string()` directly to `IpcError.details` for `EngineError::Capture(cause)`, `EngineError::Window(cause)`, `EngineError::Vision(cause)`, and `EngineError::Input(cause)`.
-  - `crates/prism-ports/src/lib.rs:275-307` allows arbitrary `String` payloads inside `CaptureError`, `WindowError`, and `InputError`, which therefore flow verbatim across the IPC wire and into `src/components/IpcErrorAlert.tsx:31-38`.
-  - `crates/prism-core/tests/engine_runner.rs:853-916` injects `"C:\\internal\\driver\\panic_trace"`, `"C:\\Windows\\System32\\user32.dll"`, and `"panic at crates/prism-core/src/input.rs:42"` into those error variants, yet asserts only `!ipc.message.contains(...)`, missing that `ipc.details` leaks all three verbatim.
-- **Required Fix:**
-  1. Map `CaptureError`, `WindowError`, `VisionError`, and `InputError` variants inside `From<EngineError> for IpcError` (`crates/prism-core/src/engine.rs:78-99`) to static, path-free diagnostic tags or safe structured numeric metadata (omitting raw `String` payloads), matching the `ConfigError -> IpcError` boundary discipline in `crates/prism-core/src/config.rs:64-172`.
-  2. Expand `engine_runner_ipc_error_conversion_is_sanitized` (`crates/prism-core/tests/engine_runner.rs:853-916`) to assert that BOTH `ipc.message` AND `ipc.details` contain zero raw host paths, driver internals, or panic strings.
-  3. Re-run `/gsd-secure-phase 01` to verify `T-01-10` closes (`threats_open: 0`, `status: verified`).
-
----
-
 ## Accepted Risks Log
 
 No accepted risks.
@@ -91,6 +75,7 @@ No accepted risks.
 | Audit Date | Threats Total | Closed | Open | Run By |
 |------------|---------------|--------|------|--------|
 | 2026-12-31 | 25 | 24 | 1 | gsd-security-auditor (ASVS L2, block_on: medium) |
+| 2026-12-31 | 25 | 25 | 0 | gsd-security-auditor (ASVS L2 re-audit after `038378a`) |
 
 ---
 
@@ -98,7 +83,15 @@ No accepted risks.
 
 - [x] All threats have a disposition (mitigate / accept / transfer)
 - [x] Accepted risks documented in Accepted Risks Log
-- [ ] `threats_open: 0` confirmed
-- [ ] `status: verified` set in frontmatter
+- [x] `threats_open: 0` confirmed
+- [x] `status: verified` set in frontmatter
 
-**Approval:** pending
+**Approval:** verified 2026-12-31
+
+## Security Audit 2026-12-31
+
+| Metric | Count |
+|---|---|
+| Threats found | 25 |
+| Closed | 25 |
+| Open | 0 |
