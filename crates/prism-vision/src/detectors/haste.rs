@@ -256,28 +256,29 @@ pub const STACK_BADGE_TEMPLATES_10X10: [[u8; 100]; 10] = [
     ),
 ];
 
-fn extract_gray_roi(frame: &FrameBuffer, rect: PixelRect) -> Option<(GrayImage, u8)> {
+fn extract_gray_roi_compact(frame: &FrameBuffer, rect: PixelRect, target_max: u32) -> Option<(GrayImage, u8)> {
     let clamped = rect.clamp_to(frame.width, frame.height);
     if clamped.is_empty() {
         return None;
     }
 
-    let w = clamped.width as usize;
-    let h = clamped.height as usize;
+    let ds = (clamped.width.max(clamped.height) / target_max.max(8)).max(1);
+    let gw = (clamped.width / ds).max(1);
+    let gh = (clamped.height / ds).max(1);
     let stride = (frame.width as usize).saturating_mul(4);
     let pixels = &frame.bgra_pixels;
 
-    let mut raw = vec![0u8; w.saturating_mul(h)];
+    let mut raw = vec![0u8; (gw as usize).saturating_mul(gh as usize)];
     let mut min_luma = u8::MAX;
     let mut max_luma = u8::MIN;
 
-    for dy in 0..h {
-        let sy = (clamped.y as usize).saturating_add(dy);
+    for dy in 0..gh {
+        let sy = clamped.y.saturating_add(dy.saturating_mul(ds)) as usize;
         let row_start = sy.saturating_mul(stride);
-        let dst_row = dy.saturating_mul(w);
+        let dst_row = (dy as usize).saturating_mul(gw as usize);
         if let Some(row) = pixels.get(row_start..row_start + stride) {
-            for dx in 0..w {
-                let sx = (clamped.x as usize).saturating_add(dx);
+            for dx in 0..gw {
+                let sx = clamped.x.saturating_add(dx.saturating_mul(ds)) as usize;
                 let off = sx.saturating_mul(4);
                 let luma = if off + 4 <= row.len() {
                     bgr_to_luma(row[off], row[off + 1], row[off + 2])
@@ -286,182 +287,13 @@ fn extract_gray_roi(frame: &FrameBuffer, rect: PixelRect) -> Option<(GrayImage, 
                 };
                 min_luma = min_luma.min(luma);
                 max_luma = max_luma.max(luma);
-                raw[dst_row + dx] = luma;
+                raw[dst_row + (dx as usize)] = luma;
             }
         }
     }
 
     let contrast = max_luma.saturating_sub(min_luma);
-    GrayImage::from_raw(clamped.width, clamped.height, raw).map(|img| (img, contrast))
-}
-
-fn best_template_ccn_zncc(
-    search: &GrayImage,
-    template: &[u8],
-    dim: u32,
-) -> (f32, u32, u32) {
-    let dim_usize = dim as usize;
-    let n = dim_usize * dim_usize;
-    if template.len() != n || search.width() < dim || search.height() < dim {
-        return (0.0, 0, 0);
-    }
-
-    let Some(template_img) = GrayImage::from_raw(dim, dim, template.to_vec()) else {
-        return (0.0, 0, 0);
-    };
-
-    let response = match_template(
-        search,
-        &template_img,
-        MatchTemplateMethod::CrossCorrelationNormalized,
-    );
-
-    let mut t_mean = 0.0f32;
-    for &v in template {
-        t_mean += f32::from(v);
-    }
-    t_mean /= n as f32;
-
-    let mut t_centered = vec![0.0f32; n];
-    let mut t_sq = 0.0f32;
-    for (dst, &v) in t_centered.iter_mut().zip(template.iter()) {
-        let d = f32::from(v) - t_mean;
-        *dst = d;
-        t_sq += d * d;
-    }
-    let t_norm = t_sq.sqrt();
-    if t_norm <= f32::EPSILON {
-        return (0.0, 0, 0);
-    }
-
-    let raw = search.as_raw();
-    let img_w = search.width() as usize;
-
-    let mut best_score = 0.0f32;
-    let mut best_ox = 0u32;
-    let mut best_oy = 0u32;
-
-    for (ox, oy, px) in response.enumerate_pixels() {
-        let ccn = px.0[0];
-        if !ccn.is_finite() || ccn <= best_score {
-            continue;
-        }
-
-        let mut sum = 0.0f32;
-        for dy in 0..dim_usize {
-            let row_start = (oy as usize + dy) * img_w + (ox as usize);
-            for dx in 0..dim_usize {
-                sum += f32::from(raw[row_start + dx]);
-            }
-        }
-        let p_mean = sum / (n as f32);
-
-        let mut num = 0.0f32;
-        let mut p_sq = 0.0f32;
-        for dy in 0..dim_usize {
-            let row_start = (oy as usize + dy) * img_w + (ox as usize);
-            let t_row = dy * dim_usize;
-            for dx in 0..dim_usize {
-                let diff = f32::from(raw[row_start + dx]) - p_mean;
-                num += diff * t_centered[t_row + dx];
-                p_sq += diff * diff;
-            }
-        }
-        let p_norm = p_sq.sqrt();
-        if p_norm <= 1e-3 {
-            continue;
-        }
-        let zncc = num / (p_norm * t_norm);
-        if !zncc.is_finite() {
-            continue;
-        }
-
-        let combined = ccn.min(zncc).clamp(-1.0, 1.0);
-        if combined > best_score {
-            best_score = combined;
-            best_ox = ox;
-            best_oy = oy;
-        }
-    }
-
-    (best_score.clamp(0.0, 1.0), best_ox, best_oy)
-}
-
-struct SlotPrefilter {
-    passed: bool,
-    min_yellow_x: u32,
-}
-
-fn prefilter_yellow_slot(
-    frame: &FrameBuffer,
-    slot: PixelRect,
-    yellow_range: HueRange,
-    min_sat: f32,
-    min_val: f32,
-) -> SlotPrefilter {
-    let step = (slot.width / 12).clamp(1, 6);
-    let stride = (frame.width as usize).saturating_mul(4);
-    let pixels = &frame.bgra_pixels;
-
-    let min_v_u8 = (min_val.clamp(0.0, 1.0) * 255.0).floor() as u8;
-    let min_sat_pct = (min_sat.clamp(0.0, 1.0) * 100.0).floor() as u32;
-
-    let mut total = 0u32;
-    let mut yellow_hits = 0u32;
-    let mut min_luma = u8::MAX;
-    let mut max_luma = u8::MIN;
-    let mut min_yellow_x = u32::MAX;
-
-    let mut y = slot.y;
-    while y < slot.bottom() {
-        let row_base = (y as usize).saturating_mul(stride);
-        let mut x = slot.x;
-        while x < slot.right() {
-            let idx = row_base.saturating_add((x as usize).saturating_mul(4));
-            if let Some(px) = pixels.get(idx..idx + 4) {
-                total = total.saturating_add(1);
-                let (b, g, r) = (px[0], px[1], px[2]);
-                let luma = bgr_to_luma(b, g, r);
-                min_luma = min_luma.min(luma);
-                max_luma = max_luma.max(luma);
-
-                // Fast integer pre-gate for bright yellow before calling float HSV conversion (D-07).
-                let max = r.max(g).max(b);
-                if max >= min_v_u8 && r > b && g > b {
-                    let min = r.min(g).min(b);
-                    if u32::from(max - min) * 100 >= u32::from(max) * min_sat_pct {
-                        let hsv = bgr_to_hsv(b, g, r);
-                        if hsv.s >= min_sat
-                            && hsv.v >= min_val
-                            && hue_in_range(hsv.h, yellow_range)
-                        {
-                            yellow_hits = yellow_hits.saturating_add(1);
-                            min_yellow_x = min_yellow_x.min(x);
-                        }
-                    }
-                }
-            }
-            x = x.saturating_add(step);
-        }
-        y = y.saturating_add(step);
-    }
-
-    if total == 0 || max_luma.saturating_sub(min_luma) < 28 {
-        return SlotPrefilter {
-            passed: false,
-            min_yellow_x: slot.x,
-        };
-    }
-
-    let yellow_ratio = yellow_hits as f32 / total as f32;
-    SlotPrefilter {
-        passed: (0.05..=0.82).contains(&yellow_ratio),
-        min_yellow_x: if min_yellow_x == u32::MAX {
-            slot.x
-        } else {
-            min_yellow_x
-        },
-    }
+    GrayImage::from_raw(gw, gh, raw).map(|img| (img, contrast))
 }
 
 fn extract_padded_yellow_gray(
@@ -476,24 +308,29 @@ fn extract_padded_yellow_gray(
         return None;
     }
 
-    let w = w_total as u32;
-    let h = h_total as u32;
+    // Integer-decimate down to ~18..35 px per axis before resizing to 18x18 (D-07).
+    let ds = ((w_total.max(h_total) as u32) / 22).max(1) as i64;
+    let gw = ((w_total / ds) as u32).max(ICON_SEARCH_DIM);
+    let gh = ((h_total / ds) as u32).max(ICON_SEARCH_DIM);
+
     let stride = (frame.width as usize).saturating_mul(4);
     let pixels = &frame.bgra_pixels;
     let max_fx = (frame.width - 1) as i64;
     let max_fy = (frame.height - 1) as i64;
 
-    let mut raw = vec![0u8; (w as usize).saturating_mul(h as usize)];
+    let mut raw = vec![0u8; (gw as usize).saturating_mul(gh as usize)];
     let mut min_val = u8::MAX;
     let mut max_val = u8::MIN;
 
-    for dy in 0..h {
-        let sy = (rect.y as i64 - pad_y + i64::from(dy)).clamp(0, max_fy) as usize;
+    for dy in 0..gh {
+        let sy = (rect.y as i64 - pad_y + (i64::from(dy) * h_total) / i64::from(gh))
+            .clamp(0, max_fy) as usize;
         let row_start = sy.saturating_mul(stride);
-        let dst_row = (dy as usize).saturating_mul(w as usize);
+        let dst_row = (dy as usize).saturating_mul(gw as usize);
         if let Some(row) = pixels.get(row_start..row_start + stride) {
-            for dx in 0..w {
-                let sx = (rect.x as i64 - pad_x + i64::from(dx)).clamp(0, max_fx) as usize;
+            for dx in 0..gw {
+                let sx = (rect.x as i64 - pad_x + (i64::from(dx) * w_total) / i64::from(gw))
+                    .clamp(0, max_fx) as usize;
                 let off = sx.saturating_mul(4);
                 // Yellow-chroma intensity (`min(R, G) - B`) isolates the bright yellow Haste
                 // lightning strokes while suppressing white stack-badge digits and non-yellow UI.
@@ -510,7 +347,240 @@ fn extract_padded_yellow_gray(
     }
 
     let contrast = max_val.saturating_sub(min_val);
-    GrayImage::from_raw(w, h, raw).map(|img| (img, contrast))
+    GrayImage::from_raw(gw, gh, raw).map(|img| (img, contrast))
+}
+
+/// Evaluates `imageproc::template_matching::match_template` (`CrossCorrelationNormalized`) and
+/// confirms the peak candidate via single-pass zero-mean ZNCC with zero heap allocations.
+fn best_template_ccn_zncc<const N: usize>(
+    search: &GrayImage,
+    template: &[u8; N],
+    dim: u32,
+) -> (f32, u32, u32) {
+    let dim_usize = dim as usize;
+    if dim_usize * dim_usize != N || search.width() < dim || search.height() < dim {
+        return (0.0, 0, 0);
+    }
+
+    let Some(template_img) = GrayImage::from_raw(dim, dim, template.to_vec()) else {
+        return (0.0, 0, 0);
+    };
+
+    let response = match_template(
+        search,
+        &template_img,
+        MatchTemplateMethod::CrossCorrelationNormalized,
+    );
+
+    // Keep top 2 CCN peaks (tiny 3x3 search space) so ZNCC executes at most twice per template.
+    let mut top = [(0.0f32, 0u32, 0u32); 2];
+    for (ox, oy, px) in response.enumerate_pixels() {
+        let ccn = px.0[0];
+        if !ccn.is_finite() || ccn <= 0.0 {
+            continue;
+        }
+        if ccn > top[0].0 {
+            top[1] = top[0];
+            top[0] = (ccn, ox, oy);
+        } else if ccn > top[1].0 {
+            top[1] = (ccn, ox, oy);
+        }
+    }
+
+    if top[0].0 <= 0.0 {
+        return (0.0, 0, 0);
+    }
+
+    let mut t_mean = 0.0f32;
+    for &v in template {
+        t_mean += f32::from(v);
+    }
+    t_mean /= N as f32;
+
+    let mut t_centered = [0.0f32; N];
+    let mut t_sq = 0.0f32;
+    for i in 0..N {
+        let d = f32::from(template[i]) - t_mean;
+        t_centered[i] = d;
+        t_sq += d * d;
+    }
+    let t_norm = t_sq.sqrt();
+    if t_norm <= f32::EPSILON {
+        return (0.0, 0, 0);
+    }
+
+    let raw = search.as_raw();
+    let img_w = search.width() as usize;
+    let inv_n = 1.0f32 / (N as f32);
+
+    let mut best_score = 0.0f32;
+    let mut best_ox = 0u32;
+    let mut best_oy = 0u32;
+
+    for &(ccn, ox, oy) in &top {
+        if ccn <= best_score {
+            break;
+        }
+        // Single-pass ZNCC: since sum(t_centered) == 0, dot(x - mean, t_centered) == dot(x, t_centered)
+        // and sum((x - mean)^2) == sum(x^2) - (sum(x))^2 / N.
+        let mut sum_x = 0.0f32;
+        let mut sum_x2 = 0.0f32;
+        let mut dot = 0.0f32;
+        for dy in 0..dim_usize {
+            let row_start = (oy as usize + dy) * img_w + (ox as usize);
+            let t_row = dy * dim_usize;
+            for dx in 0..dim_usize {
+                let x = f32::from(raw[row_start + dx]);
+                sum_x += x;
+                sum_x2 += x * x;
+                dot += x * t_centered[t_row + dx];
+            }
+        }
+        let var_sum = (sum_x2 - sum_x * sum_x * inv_n).max(0.0);
+        let p_norm = var_sum.sqrt();
+        if p_norm <= 1e-3 {
+            continue;
+        }
+        let zncc = dot / (p_norm * t_norm);
+        if !zncc.is_finite() {
+            continue;
+        }
+        let combined = ccn.min(zncc).clamp(-1.0, 1.0);
+        if combined > best_score {
+            best_score = combined;
+            best_ox = ox;
+            best_oy = oy;
+        }
+    }
+
+    (best_score.clamp(0.0, 1.0), best_ox, best_oy)
+}
+
+fn find_yellow_candidate_xs(
+    frame: &FrameBuffer,
+    roi: PixelRect,
+    slot_size: u32,
+    yellow_range: HueRange,
+    min_sat: f32,
+    min_val: f32,
+) -> Vec<u32> {
+    let step = (slot_size / 8).clamp(2, 8);
+    let cols = ((roi.width.saturating_add(step - 1)) / step) as usize;
+    if cols == 0 {
+        return Vec::new();
+    }
+
+    let stride = (frame.width as usize).saturating_mul(4);
+    let pixels = &frame.bgra_pixels;
+    let min_v_u8 = (min_val.clamp(0.0, 1.0) * 255.0).floor() as u8;
+    let min_sat_pct = (min_sat.clamp(0.0, 1.0) * 100.0).floor() as u32;
+
+    let mut col_yellow_hits = vec![0u16; cols];
+    let mut rows_sampled = 0u16;
+    let mut total_yellow = 0u32;
+    let mut total_samples = 0u32;
+    let mut min_luma = u8::MAX;
+    let mut max_luma = u8::MIN;
+
+    let mut y = roi.y;
+    while y < roi.bottom() {
+        rows_sampled = rows_sampled.saturating_add(1);
+        let row_base = (y as usize).saturating_mul(stride);
+        let mut c = 0usize;
+        let mut x = roi.x;
+        while x < roi.right() && c < cols {
+            let idx = row_base.saturating_add((x as usize).saturating_mul(4));
+            if let Some(px) = pixels.get(idx..idx + 4) {
+                total_samples = total_samples.saturating_add(1);
+                let (b, g, r) = (px[0], px[1], px[2]);
+                let luma = bgr_to_luma(b, g, r);
+                min_luma = min_luma.min(luma);
+                max_luma = max_luma.max(luma);
+
+                // Fast integer pre-gate for bright yellow before float HSV conversion (D-07).
+                let max = r.max(g).max(b);
+                if max >= min_v_u8 && r > b && g > b {
+                    let min = r.min(g).min(b);
+                    if u32::from(max - min) * 100 >= u32::from(max) * min_sat_pct {
+                        let hsv = bgr_to_hsv(b, g, r);
+                        if hsv.s >= min_sat
+                            && hsv.v >= min_val
+                            && hue_in_range(hsv.h, yellow_range)
+                        {
+                            col_yellow_hits[c] = col_yellow_hits[c].saturating_add(1);
+                            total_yellow = total_yellow.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            c += 1;
+            x = x.saturating_add(step);
+        }
+        y = y.saturating_add(step);
+    }
+
+    // Fast rejection: empty strip, non-Haste buffs, or solid flat yellow screen.
+    if total_samples == 0
+        || total_yellow == 0
+        || max_luma.saturating_sub(min_luma) < 28
+        || (total_yellow as f32 / total_samples as f32) > 0.82
+    {
+        return Vec::new();
+    }
+
+    let max_x = roi.right().saturating_sub(slot_size);
+    let bolt_inset = ((slot_size as f32) * 0.125).round() as u32;
+    let slot_cols = ((slot_size / step) as usize).max(1);
+    let max_gap_cols = (slot_cols / 3).max(1);
+    let mut candidates = Vec::with_capacity(4);
+
+    let mut c = 0usize;
+    while c < cols {
+        if col_yellow_hits[c] == 0 {
+            c += 1;
+            continue;
+        }
+        let run_start = c;
+        let mut run_end = c;
+        let mut gap = 0usize;
+        let mut run_hits = 0u32;
+        while c < cols {
+            if col_yellow_hits[c] > 0 {
+                run_hits = run_hits.saturating_add(u32::from(col_yellow_hits[c]));
+                run_end = c;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > max_gap_cols {
+                    break;
+                }
+            }
+            c += 1;
+        }
+
+        let slot_total = (slot_cols as u32).saturating_mul(u32::from(rows_sampled)).max(1);
+        let ratio = run_hits as f32 / slot_total as f32;
+        if (0.05..=0.82).contains(&ratio) {
+            let start_px = roi.x.saturating_add((run_start as u32).saturating_mul(step));
+            let aligned_x = start_px.saturating_sub(bolt_inset).clamp(roi.x, max_x);
+            if !candidates.contains(&aligned_x) {
+                candidates.push(aligned_x);
+            }
+            // If a yellow run spans multiple slots wide, also inspect its right edge.
+            let run_w_cols = run_end.saturating_sub(run_start) + 1;
+            if run_w_cols > slot_cols {
+                let mid_px = roi
+                    .x
+                    .saturating_add(((run_start + slot_cols) as u32).saturating_mul(step));
+                let mid_aligned = mid_px.saturating_sub(bolt_inset).clamp(roi.x, max_x);
+                if !candidates.contains(&mid_aligned) {
+                    candidates.push(mid_aligned);
+                }
+            }
+        }
+    }
+
+    candidates
 }
 
 fn evaluate_haste_icon_slot(frame: &FrameBuffer, slot: PixelRect) -> (f32, PixelRect) {
@@ -574,7 +644,7 @@ fn classify_stack_badge(
     }
     .clamp_to(frame.width, frame.height);
 
-    let Some((gray, contrast)) = extract_gray_roi(frame, badge_rect) else {
+    let Some((gray, contrast)) = extract_gray_roi_compact(frame, badge_rect, 20) else {
         return (1, 0.0);
     };
 
@@ -591,7 +661,8 @@ fn classify_stack_badge(
         DIGIT_TEMPLATE_DIM,
         FilterType::Triangle,
     );
-    let mut padded = GrayImage::from_pixel(DIGIT_SEARCH_DIM, DIGIT_SEARCH_DIM, image::Luma([24u8]));
+    let mut padded =
+        GrayImage::from_pixel(DIGIT_SEARCH_DIM, DIGIT_SEARCH_DIM, image::Luma([24u8]));
     for y in 0..DIGIT_TEMPLATE_DIM {
         for x in 0..DIGIT_TEMPLATE_DIM {
             padded.put_pixel(x + 1, y + 1, *badge_10.get_pixel(x, y));
@@ -638,66 +709,32 @@ pub fn detect_haste_stacks(
     };
 
     let slot_size = roi.height.clamp(ICON_TEMPLATE_DIM, roi.width);
-    let max_x = roi.right().saturating_sub(slot_size);
-    let stride_x = (slot_size / 2).max(4);
-
-    let mut coarse_xs = Vec::with_capacity(((roi.width / stride_x) as usize).saturating_add(2));
-    let mut cx = roi.x;
-    while cx <= max_x {
-        coarse_xs.push(cx);
-        if cx == max_x {
-            break;
-        }
-        cx = cx.saturating_add(stride_x).min(max_x);
+    let candidate_xs = find_yellow_candidate_xs(
+        frame,
+        roi,
+        slot_size,
+        yellow_range,
+        ht.yellow_min_saturation,
+        ht.yellow_min_value,
+    );
+    if candidate_xs.is_empty() {
+        return HasteDetectionResult::default();
     }
 
     let mut best_icon_ncc = 0.0f32;
     let mut best_slot = PixelRect::default();
-    let mut evaluated_xs: Vec<u32> = Vec::with_capacity(8);
 
-    for slot_x in coarse_xs {
-        let candidate = PixelRect {
+    for slot_x in candidate_xs {
+        let test_rect = PixelRect {
             x: slot_x,
             y: roi.y,
             width: slot_size,
             height: slot_size,
         };
-        let pre = prefilter_yellow_slot(
-            frame,
-            candidate,
-            yellow_range,
-            ht.yellow_min_saturation,
-            ht.yellow_min_value,
-        );
-        if !pre.passed {
-            continue;
-        }
-
-        // Estimate the exact tile left edge from the leftmost yellow lightning stroke (~12.5% inset)
-        // so tiles at arbitrary slot indices and inter-slot gaps align cleanly within 1-2 px.
-        let bolt_inset = ((slot_size as f32) * 0.125).round() as u32;
-        let aligned_x = pre
-            .min_yellow_x
-            .saturating_sub(bolt_inset)
-            .clamp(roi.x, max_x);
-
-        for test_x in [slot_x, aligned_x] {
-            if evaluated_xs.contains(&test_x) {
-                continue;
-            }
-            evaluated_xs.push(test_x);
-
-            let test_rect = PixelRect {
-                x: test_x,
-                y: roi.y,
-                width: slot_size,
-                height: slot_size,
-            };
-            let (score, refined_rect) = evaluate_haste_icon_slot(frame, test_rect);
-            if score.is_finite() && score > best_icon_ncc {
-                best_icon_ncc = score;
-                best_slot = refined_rect;
-            }
+        let (score, refined_rect) = evaluate_haste_icon_slot(frame, test_rect);
+        if score.is_finite() && score > best_icon_ncc {
+            best_icon_ncc = score;
+            best_slot = refined_rect;
         }
     }
 
@@ -884,6 +921,7 @@ mod tests {
             let gap = (slot_size / 8).max(4);
 
             for (lighting, night, sky) in skies {
+                let mut frame = make_solid_frame(w, h, dpi, sky);
                 for (slot_idx, badge, expected) in [
                     (0u32, None, 1u8),
                     (0, Some(1), 1),
@@ -897,7 +935,7 @@ mod tests {
                     (1, Some(9), 9),
                     (3, Some(10), 10),
                 ] {
-                    let mut frame = make_solid_frame(w, h, dpi, sky);
+                    fill_rect(&mut frame, strip, sky);
                     for idx in 0..4u32 {
                         let x = strip.x + idx * (slot_size + gap);
                         let tile_rect = PixelRect {
@@ -910,9 +948,9 @@ mod tests {
                             draw_haste_tile(&mut frame, tile_rect, badge, night);
                         } else {
                             let color = match idx % 3 {
-                                0 => [235, 130, 45, 255], // blue boost
-                                1 => [55, 65, 235, 255],  // red boost
-                                _ => [75, 215, 70, 255],  // focus green
+                                0 => [235, 130, 45, 255],
+                                1 => [55, 65, 235, 255],
+                                _ => [75, 215, 70, 255],
                             };
                             draw_non_haste_buff_tile(&mut frame, tile_rect, color);
                         }
@@ -952,14 +990,12 @@ mod tests {
             ..HudAnchors::default()
         };
 
-        // 1. Empty buff strip
         let empty_day = make_solid_frame(1920, 1080, 1.0, [235, 195, 130, 255]);
         let res_empty = detect_haste_stacks(&empty_day, &profile, &mapper, &anchors_present);
         assert_eq!(res_empty.haste_stacks, 0);
         assert_eq!(res_empty.icon_ncc, 0.0);
         assert_eq!(res_empty.confidence, 0.0);
 
-        // 2. Non-Haste blue/red/green buff tiles only
         let mut non_haste = make_solid_frame(1920, 1080, 1.0, [235, 195, 130, 255]);
         let strip = mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::BuffStrip);
         let slot_size = strip.height.clamp(16, strip.width);
@@ -985,7 +1021,6 @@ mod tests {
         assert_eq!(res_non_haste.icon_ncc, 0.0);
         assert_eq!(res_non_haste.confidence, 0.0);
 
-        // 3. Uniform solid black, white, and bright yellow screens
         for bgra in [
             [0u8, 0, 0, 255],
             [255, 255, 255, 255],
@@ -998,14 +1033,12 @@ mod tests {
             assert_eq!(res.confidence, 0.0);
         }
 
-        // 4. Minimal 1x1 valid frame
         let tiny = make_solid_frame(1, 1, 1.0, [20, 230, 250, 255]);
         let res_tiny = detect_haste_stacks(&tiny, &profile, &mapper, &HudAnchors::default());
         assert_eq!(res_tiny.haste_stacks, 0);
         assert_eq!(res_tiny.icon_ncc, 0.0);
         assert_eq!(res_tiny.confidence, 0.0);
 
-        // 5. Missing primary HUD anchors scale confidence down by <= anchor_loss_confidence_scale
         let mut with_haste = make_solid_frame(1920, 1080, 1.0, [235, 195, 130, 255]);
         draw_haste_tile(
             &mut with_haste,

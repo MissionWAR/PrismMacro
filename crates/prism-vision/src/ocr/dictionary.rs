@@ -717,28 +717,34 @@ impl QuestDictionary {
             return None;
         }
 
-        let mut digits = String::with_capacity(trimmed.len());
+        let mut value = 0u64;
+        let mut digit_count = 0usize;
         let mut has_ascii_digit = false;
         for ch in trimmed.chars() {
             match self.classify_numeric_char(ch) {
                 NumericCharKind::Digit(d) => {
                     has_ascii_digit = true;
-                    digits.push(d);
+                    value = value
+                        .checked_mul(10)?
+                        .checked_add(u64::from((d as u8).saturating_sub(b'0')))?;
+                    digit_count += 1;
                 }
                 NumericCharKind::Lookalike(d) => {
-                    digits.push(d);
+                    value = value
+                        .checked_mul(10)?
+                        .checked_add(u64::from((d as u8).saturating_sub(b'0')))?;
+                    digit_count += 1;
                 }
                 NumericCharKind::Separator => {}
                 NumericCharKind::Invalid => return None,
             }
         }
 
-        if digits.is_empty() {
+        if digit_count == 0 {
             return None;
         }
 
-        let value = digits.parse::<u64>().ok()?;
-        Some((value, has_ascii_digit, digits.len()))
+        Some((value, has_ascii_digit, digit_count))
     }
 
     /// Sanitizes an OCR numeric token (`0/O/o/D`, `1/I/l/|`, `5/S/s`, `,`/`.`) without overflow panics.
@@ -753,7 +759,8 @@ impl QuestDictionary {
 
     /// Extracts the rightmost valid `<current> / <target>` progress span in linear `O(N)` time (`T-02-09`).
     pub fn parse_progress_counts(&self, line: &str) -> Option<ProgressCounts> {
-        if line.is_empty() {
+        // Every valid `<current> / <target>` pair requires at least one ASCII digit (`0..=9`).
+        if line.is_empty() || !line.bytes().any(|b| b.is_ascii_digit()) {
             return None;
         }
 
