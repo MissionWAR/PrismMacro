@@ -39,6 +39,10 @@ deny = [
     { crate = "windows", wrappers = ["prism-platform-win32", "tao", "tauri", "tauri-runtime", "tauri-runtime-wry", "webview2-com", "webview2-com-sys", "wry"] },
     { crate = "xcap", wrappers = ["prism-platform-win32"] },
     { crate = "windows-capture", wrappers = ["prism-platform-win32"] },
+
+    # Approved pure-Rust offline OCR crates strictly isolated to prism-vision (D-08, T-02-04).
+    { crate = "ocrs", wrappers = ["prism-vision"] },
+    { crate = "rten", wrappers = ["prism-vision", "ocrs"] },
 ]
 
 [licenses]
