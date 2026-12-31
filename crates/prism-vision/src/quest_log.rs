@@ -8,9 +8,9 @@ use image::RgbImage;
 use prism_ports::FrameBuffer;
 use serde::{Deserialize, Serialize};
 
-use crate::color::{bgr_to_luma, crop_roi_to_rgb};
+use crate::color::{bgr_to_hsv, bgr_to_luma, crop_roi_to_rgb, hue_in_range};
 use crate::ocr::{QuestBearId, QuestDictionary, TextRecognizer};
-use crate::profile::{QuestLogThresholds, RoiId, VisionProfile};
+use crate::profile::{HueRange, QuestLogThresholds, RoiId, VisionProfile};
 use crate::viewport::ViewportMapper;
 use crate::{HudAnchors, PixelRect, VisionError};
 
@@ -663,11 +663,289 @@ impl ParsedQuestLog {
 /// Measures green progress-bar fill ratio (`0.0..=1.0`) and visual completion directly behind and
 /// beneath a recognized objective line Y-band on the color stitched strip (`D-16`).
 pub fn measure_visual_progress_bar(
-    _strip: &RgbImage,
-    _line_rect: PixelRect,
-    _thresholds: &QuestLogThresholds,
+    strip: &RgbImage,
+    line_rect: PixelRect,
+    thresholds: &QuestLogThresholds,
 ) -> (Option<f32>, bool) {
-    (None, false)
+    if strip.width() < 8 || strip.height() < 4 || line_rect.is_empty() {
+        return (None, false);
+    }
+
+    let y_start = line_rect.y.min(strip.height().saturating_sub(1));
+    let extra_below = line_rect.height.clamp(6, 20);
+    let y_end = line_rect
+        .bottom()
+        .saturating_add(extra_below)
+        .min(strip.height());
+    if y_end <= y_start {
+        return (None, false);
+    }
+
+    let margin_x = strip.width() / 25;
+    let x_start = margin_x.min(strip.width().saturating_sub(1));
+    let x_end = strip
+        .width()
+        .saturating_sub(margin_x)
+        .max(x_start.saturating_add(1))
+        .min(strip.width());
+    let bar_width = x_end.saturating_sub(x_start);
+    if bar_width == 0 {
+        return (None, false);
+    }
+
+    let green_hue = HueRange {
+        min_deg: thresholds.green_bar_hue_min_deg,
+        max_deg: thresholds.green_bar_hue_max_deg,
+    };
+    let min_row_green = (bar_width / 25).max(3);
+
+    let mut qualifying_rows = 0u32;
+    let mut min_leftmost_green = u32::MAX;
+    let mut max_rightmost_green = 0u32;
+
+    for y in y_start..y_end {
+        let mut green_count = 0u32;
+        let mut row_left = u32::MAX;
+        let mut row_right = 0u32;
+        for x in x_start..x_end {
+            let rgb = strip.get_pixel(x, y).0;
+            let hsv = bgr_to_hsv(rgb[2], rgb[1], rgb[0]);
+            if hue_in_range(hsv.h, green_hue)
+                && hsv.s >= thresholds.green_bar_min_saturation
+                && hsv.v >= thresholds.green_bar_min_value
+            {
+                green_count = green_count.saturating_add(1);
+                if x < row_left {
+                    row_left = x;
+                }
+                if x > row_right {
+                    row_right = x;
+                }
+            }
+        }
+        if green_count >= min_row_green {
+            qualifying_rows = qualifying_rows.saturating_add(1);
+            if row_left < min_leftmost_green {
+                min_leftmost_green = row_left;
+            }
+            if row_right > max_rightmost_green {
+                max_rightmost_green = row_right;
+            }
+        }
+    }
+
+    let min_qualifying_rows = if y_end.saturating_sub(y_start) <= 3 {
+        1
+    } else {
+        2
+    };
+    if qualifying_rows < min_qualifying_rows || min_leftmost_green == u32::MAX {
+        return (None, false);
+    }
+
+    let bar_left = if min_leftmost_green <= x_start.saturating_add(bar_width / 6) {
+        min_leftmost_green
+    } else {
+        x_start
+    };
+    let span = x_end.saturating_sub(bar_left).max(1) as f32;
+    let filled = max_rightmost_green
+        .saturating_sub(bar_left)
+        .saturating_add(1) as f32;
+    let ratio = (filled / span).clamp(0.0, 1.0);
+    let complete =
+        thresholds.green_complete_ratio.is_finite() && ratio >= thresholds.green_complete_ratio;
+
+    (Some(ratio), complete)
+}
+
+/// Computes strict objective completion enforcing the `current < target => false` invariant so
+/// partial objectives such as `49,999 / 50,000` are never falsely completed (`PROHIB-03`, `T-02-17`).
+fn compute_objective_is_complete(
+    current: Option<u64>,
+    target: Option<u64>,
+    has_completion_marker: bool,
+    visual_progress_ratio: Option<f32>,
+    green_complete_ratio: f32,
+) -> bool {
+    if let (Some(curr), Some(tgt)) = (current, target) {
+        return tgt > 0 && curr >= tgt;
+    }
+
+    has_completion_marker
+        && visual_progress_ratio
+            .is_none_or(|r| green_complete_ratio.is_finite() && r >= green_complete_ratio)
+}
+
+fn is_objective_action_verb(token: &str) -> bool {
+    let trimmed = token.trim_matches(|ch: char| !ch.is_alphabetic());
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "collect"
+            | "defeat"
+            | "use"
+            | "discover"
+            | "harvest"
+            | "feed"
+            | "earn"
+            | "find"
+            | "claim"
+            | "donate"
+            | "pop"
+            | "catch"
+            | "summon"
+            | "complete"
+            | "plant"
+            | "grow"
+            | "buy"
+            | "craft"
+            | "open"
+            | "hatch"
+            | "equip"
+            | "reach"
+            | "activate"
+    )
+}
+
+/// UTF-8 char-safe heuristic classifying unknown future/event NPC headers as `QuestBearId::Other`.
+fn detect_unknown_other_bear_header(cleaned: &str, dict: &QuestDictionary) -> Option<QuestBearId> {
+    if cleaned.is_empty()
+        || cleaned.chars().any(|ch| ch.is_ascii_digit())
+        || dict.parse_progress_counts(cleaned).is_some()
+        || dict.is_completion_marker(cleaned)
+        || dict.contains_quarantine_keyword(cleaned)
+    {
+        return None;
+    }
+
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 6 {
+        return None;
+    }
+
+    let first_alpha = tokens
+        .iter()
+        .find(|tok| tok.chars().any(char::is_alphabetic))?;
+    if is_objective_action_verb(first_alpha) {
+        return None;
+    }
+
+    let alpha_word_count = tokens
+        .iter()
+        .filter(|tok| tok.chars().any(char::is_alphabetic))
+        .count();
+
+    if cleaned.ends_with(':') && (1..=4).contains(&alpha_word_count) {
+        let stripped = cleaned.trim_end_matches(':');
+        return QuestDictionary::normalize_other_bear_name(stripped).map(QuestBearId::Other);
+    }
+
+    let mentions_bear_or_bee = tokens.iter().any(|tok| {
+        let word = tok
+            .trim_matches(|ch: char| !ch.is_alphabetic())
+            .to_ascii_lowercase();
+        word == "bear" || word == "bee"
+    });
+    if mentions_bear_or_bee && (1..=3).contains(&alpha_word_count) {
+        return QuestDictionary::normalize_other_bear_name(cleaned).map(QuestBearId::Other);
+    }
+
+    None
+}
+
+fn find_matching_quest_index(
+    quests: &[ParsedQuest],
+    bear: &QuestBearId,
+    dict: &QuestDictionary,
+) -> Option<usize> {
+    quests.iter().position(|q| match (&q.bear, bear) {
+        (QuestBearId::KnownV1(a), QuestBearId::KnownV1(b)) => a == b,
+        (QuestBearId::Other(a), QuestBearId::Other(b)) => a == b || dict.is_duplicate_line(a, b),
+        _ => false,
+    })
+}
+
+fn clamp_unit(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn merge_duplicate_objective(
+    existing: &mut ParsedObjective,
+    candidate: ParsedObjective,
+    green_complete_ratio: f32,
+) {
+    if candidate.confidence > existing.confidence {
+        existing.confidence = candidate.confidence;
+        if !candidate.normalized_description.is_empty() {
+            existing.normalized_description = candidate.normalized_description;
+        }
+    }
+    if existing.current.is_none() && candidate.current.is_some() {
+        existing.current = candidate.current;
+    }
+    if existing.target.is_none() && candidate.target.is_some() {
+        existing.target = candidate.target;
+    }
+    match (existing.visual_progress_ratio, candidate.visual_progress_ratio) {
+        (None, Some(r)) => existing.visual_progress_ratio = Some(r),
+        (Some(a), Some(b)) if b > a => existing.visual_progress_ratio = Some(b),
+        _ => {}
+    }
+    if existing.matched_field.is_none() {
+        existing.matched_field = candidate.matched_field;
+    }
+    if existing.matched_mob.is_none() {
+        existing.matched_mob = candidate.matched_mob;
+    }
+    if existing.matched_token.is_none() {
+        existing.matched_token = candidate.matched_token;
+    }
+    if existing.matched_pollen_color.is_none() {
+        existing.matched_pollen_color = candidate.matched_pollen_color;
+    }
+    existing.has_completion_marker |= candidate.has_completion_marker;
+    existing.has_quarantine_keyword |= candidate.has_quarantine_keyword;
+    existing.unrecognized &= candidate.unrecognized;
+
+    let green_complete = existing
+        .visual_progress_ratio
+        .is_some_and(|r| green_complete_ratio.is_finite() && r >= green_complete_ratio);
+    existing.visually_complete =
+        existing.visually_complete || green_complete || existing.has_completion_marker;
+    existing.is_complete = compute_objective_is_complete(
+        existing.current,
+        existing.target,
+        existing.has_completion_marker,
+        existing.visual_progress_ratio,
+        green_complete_ratio,
+    );
+}
+
+fn insert_or_dedup_objective(
+    list: &mut Vec<ParsedObjective>,
+    candidate: ParsedObjective,
+    dict: &QuestDictionary,
+    green_complete_ratio: f32,
+) -> bool {
+    if let Some(existing) = list.iter_mut().find(|existing| {
+        let counts_compatible =
+            existing.current == candidate.current && existing.target == candidate.target;
+        counts_compatible
+            && (dict.is_duplicate_line(
+                &existing.normalized_description,
+                &candidate.normalized_description,
+            ) || dict.is_duplicate_line(&existing.raw_ocr_text, &candidate.raw_ocr_text))
+    }) {
+        merge_duplicate_objective(existing, candidate, green_complete_ratio);
+        true
+    } else {
+        list.push(candidate);
+        false
+    }
 }
 
 /// Pure, input-free Quest Log scroll stitcher and lossless quest parser (`D-13`..`D-16`).
@@ -725,36 +1003,221 @@ impl<R: TextRecognizer> QuestLogStitcher<R> {
     }
 
     /// Returns `true` when two already-cropped Quest Panel images form a bottom-of-list plateau.
-    pub fn is_crop_plateau(&self, _prev_crop: &RgbImage, _curr_crop: &RgbImage) -> bool {
-        false
+    pub fn is_crop_plateau(&self, prev_crop: &RgbImage, curr_crop: &RgbImage) -> bool {
+        is_panel_crop_plateau(prev_crop, curr_crop, self.config.plateau_max_mad)
     }
 
     /// Crops two full `FrameBuffer`s (excluding the scrollbar margin) and checks bottom plateau.
     pub fn is_bottom_plateau(
         &self,
-        _prev_frame: &FrameBuffer,
-        _curr_frame: &FrameBuffer,
-        _anchors: &HudAnchors,
+        prev_frame: &FrameBuffer,
+        curr_frame: &FrameBuffer,
+        anchors: &HudAnchors,
     ) -> Result<bool, VisionError> {
-        Ok(false)
+        let prev_crop = crop_quest_panel_excluding_scrollbar(prev_frame, &self.profile, anchors)?;
+        let curr_crop = crop_quest_panel_excluding_scrollbar(curr_frame, &self.profile, anchors)?;
+        Ok(self.is_crop_plateau(&prev_crop, &curr_crop))
     }
 
     /// Validates, crops, stitches, runs OCR on, and losslessly parses a sequence of full frames.
     pub fn stitch_and_parse_frames(
         &self,
-        _frames: &[FrameBuffer],
-        _anchors: &HudAnchors,
+        frames: &[FrameBuffer],
+        anchors: &HudAnchors,
     ) -> Result<ParsedQuestLog, VisionError> {
-        Ok(ParsedQuestLog::default())
+        if frames.is_empty() {
+            return Ok(ParsedQuestLog::default());
+        }
+
+        let cap = self.config.max_frames;
+        let frames_truncated = frames.len() > cap;
+
+        let mut crops = Vec::with_capacity(frames.len().min(cap));
+        for frame in frames.iter().take(cap) {
+            crops.push(crop_quest_panel_excluding_scrollbar(
+                frame,
+                &self.profile,
+                anchors,
+            )?);
+        }
+
+        let mut log = self.stitch_and_parse_crops(&crops)?;
+        log.frames_truncated = log.frames_truncated || frames_truncated;
+        Ok(log)
     }
 
     /// Stitches scrollbar-excluded Quest Panel crops, runs OCR, pairs visual green bars, and
     /// builds a lossless [`ParsedQuestLog`].
     pub fn stitch_and_parse_crops(
         &self,
-        _crops: &[RgbImage],
+        crops: &[RgbImage],
     ) -> Result<ParsedQuestLog, VisionError> {
-        Ok(ParsedQuestLog::default())
+        let stitch = stitch_panel_crops(crops, &self.config);
+        if stitch.segments.is_empty() {
+            return Ok(ParsedQuestLog::default());
+        }
+
+        let ql_thresholds = &self.profile.thresholds.quest_log;
+        let green_complete_ratio = ql_thresholds.green_complete_ratio;
+
+        let mut quests: Vec<ParsedQuest> = Vec::new();
+        let mut orphan_lines: Vec<ParsedObjective> = Vec::new();
+        let mut active_quest_idx: Option<usize> = None;
+        let mut deduplicated_objective_count = 0usize;
+
+        for segment in &stitch.segments {
+            let lines = self.recognizer.recognize_lines(&segment.image)?;
+            for line in lines {
+                let cleaned = QuestDictionary::clean_ocr_text(&line.text);
+                if cleaned.is_empty() {
+                    continue;
+                }
+
+                let line_conf = clamp_unit(line.confidence);
+
+                // 1. Check bear header (known v1/other dictionary match first, then unknown Other heuristic).
+                let bear_match = if self.dictionary.parse_progress_counts(&cleaned).is_none() {
+                    self.dictionary
+                        .match_bear_header(&cleaned)
+                        .map(|m| (m.bear_id, clamp_unit(m.similarity as f32)))
+                        .or_else(|| {
+                            detect_unknown_other_bear_header(&cleaned, &self.dictionary)
+                                .map(|b| (b, line_conf))
+                        })
+                } else {
+                    None
+                };
+
+                if let Some((bear_id, bear_sim)) = bear_match {
+                    let header_conf = clamp_unit((line_conf + bear_sim) * 0.5);
+                    if let Some(existing_idx) =
+                        find_matching_quest_index(&quests, &bear_id, &self.dictionary)
+                    {
+                        if header_conf > quests[existing_idx].confidence {
+                            quests[existing_idx].confidence = header_conf;
+                        }
+                        active_quest_idx = Some(existing_idx);
+                    } else {
+                        quests.push(ParsedQuest {
+                            bear: bear_id,
+                            raw_header_text: line.text.clone(),
+                            quest_title: None,
+                            objectives: Vec::new(),
+                            ready_for_turn_in: false,
+                            has_unrecognized_objectives: false,
+                            confidence: header_conf,
+                        });
+                        active_quest_idx = Some(quests.len() - 1);
+                    }
+                    continue;
+                }
+
+                // 2. Check standalone completion marker (e.g., "Complete!") paired with the preceding objective.
+                if self.dictionary.is_completion_marker(&cleaned)
+                    && cleaned.split_whitespace().count() <= 3
+                    && let Some(q_idx) = active_quest_idx
+                    && let Some(last_obj) = quests[q_idx].objectives.last_mut()
+                {
+                    let (marker_visual_ratio, _) =
+                        measure_visual_progress_bar(&segment.image, line.rect, ql_thresholds);
+                    match (last_obj.visual_progress_ratio, marker_visual_ratio) {
+                        (None, Some(r)) => last_obj.visual_progress_ratio = Some(r),
+                        (Some(a), Some(b)) if b > a => last_obj.visual_progress_ratio = Some(b),
+                        _ => {}
+                    }
+                    last_obj.has_completion_marker = true;
+                    last_obj.visually_complete = true;
+                    last_obj.is_complete = compute_objective_is_complete(
+                        last_obj.current,
+                        last_obj.target,
+                        last_obj.has_completion_marker,
+                        last_obj.visual_progress_ratio,
+                        green_complete_ratio,
+                    );
+                    continue;
+                }
+
+                // 3. Parse objective line and correlate visual green progress bar on the stitched strip.
+                let norm = self.dictionary.normalize_objective_line(&cleaned);
+                let (visual_progress_ratio, green_complete) =
+                    measure_visual_progress_bar(&segment.image, line.rect, ql_thresholds);
+                let current = norm.progress.map(|p| p.current);
+                let target = norm.progress.map(|p| p.target);
+                let visually_complete = green_complete || norm.has_completion_marker;
+                let is_complete = compute_objective_is_complete(
+                    current,
+                    target,
+                    norm.has_completion_marker,
+                    visual_progress_ratio,
+                    green_complete_ratio,
+                );
+                let confidence =
+                    clamp_unit(line_conf * 0.5 + clamp_unit(norm.confidence) * 0.5);
+
+                let candidate = ParsedObjective {
+                    raw_ocr_text: line.text.clone(),
+                    normalized_description: norm.normalized_description,
+                    current,
+                    target,
+                    visual_progress_ratio,
+                    visually_complete,
+                    is_complete,
+                    matched_field: norm.matched_field,
+                    matched_mob: norm.matched_mob,
+                    matched_token: norm.matched_token,
+                    matched_pollen_color: norm.matched_pollen_color,
+                    has_completion_marker: norm.has_completion_marker,
+                    has_quarantine_keyword: norm.has_quarantine_keyword,
+                    unrecognized: norm.unrecognized,
+                    confidence,
+                };
+
+                let target_list = if let Some(q_idx) = active_quest_idx {
+                    &mut quests[q_idx].objectives
+                } else {
+                    &mut orphan_lines
+                };
+
+                if insert_or_dedup_objective(
+                    target_list,
+                    candidate,
+                    &self.dictionary,
+                    green_complete_ratio,
+                ) {
+                    deduplicated_objective_count += 1;
+                }
+            }
+        }
+
+        // Finalize aggregate quest completion and unrecognized status (D-15, D-16, PROHIB-03, T-02-17).
+        for quest in &mut quests {
+            quest.has_unrecognized_objectives = quest.objectives.iter().any(|o| o.unrecognized);
+            quest.ready_for_turn_in = !quest.objectives.is_empty()
+                && quest
+                    .objectives
+                    .iter()
+                    .all(|o| o.is_complete && !o.unrecognized);
+
+            if !quest.objectives.is_empty() {
+                let sum: f32 = quest.confidence
+                    + quest.objectives.iter().map(|o| o.confidence).sum::<f32>();
+                let denom = (quest.objectives.len() + 1) as f32;
+                quest.confidence = clamp_unit(sum / denom);
+            } else {
+                quest.confidence = clamp_unit(quest.confidence);
+            }
+        }
+
+        Ok(ParsedQuestLog {
+            quests,
+            orphan_lines,
+            frames_processed: stitch.frames_processed,
+            frames_truncated: stitch.frames_truncated,
+            plateau_detected: stitch.plateau_detected,
+            seam_stitch_count: stitch.seam_stitch_count,
+            fallback_split_count: stitch.fallback_split_count,
+            deduplicated_objective_count,
+        })
     }
 }
 

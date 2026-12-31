@@ -132,7 +132,7 @@ fn embed_crop_in_frame(
     let frame_w = 1920u32;
     let frame_h = 1080u32;
     let mut bgra = vec![24u8; (frame_w as usize) * (frame_h as usize) * 4];
-    for chunk in bgra.chunks_exact_mut(4) {
+    for chunk in bgra.as_chunks_mut::<4>().0 {
         chunk[0] = 28;
         chunk[1] = 24;
         chunk[2] = 22;
@@ -485,7 +485,7 @@ fn handles_empty_degenerate_orphan_and_multibyte_utf8_inputs_purely() {
         bgra_pixels: vec![40u8; 1280 * 720 * 4],
     };
     let blank_log = stitcher
-        .stitch_and_parse_frames(&[blank_frame.clone()], &anchors)
+        .stitch_and_parse_frames(std::slice::from_ref(&blank_frame), &anchors)
         .expect("uniform blank frame must succeed");
     assert!(blank_log.quests.is_empty());
     assert_eq!(blank_log.frames_processed, 1);
