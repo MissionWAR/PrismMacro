@@ -1,10 +1,14 @@
 //! Sub-5 ms non-OCR HUD detectors and stateless [`DefaultVisionPipeline`] (`D-07`, `D-11`).
 
 pub mod anchors;
+pub mod death;
+pub mod haste;
 pub mod hive;
 pub mod pollen;
 
 pub use anchors::{AnchorDetectionResult, detect_hud_anchors_and_hygiene};
+pub use death::{DeathDetectionResult, detect_character_death};
+pub use haste::{HasteDetectionResult, detect_haste_stacks};
 pub use hive::{
     HiveBalloonDetection, HivePromptDetection, detect_hive_balloon, detect_hive_prompt,
 };
