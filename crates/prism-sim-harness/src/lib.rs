@@ -253,7 +253,11 @@ pub const fn mouse_button_name(button: MouseButton) -> &'static str {
 
 /// Canonical serializable input event payload recorded by [`RecordingInputDriver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RecordedAction {
     KeyDown { key: String },
     KeyUp { key: String },
@@ -543,7 +547,12 @@ pub struct SyntheticCapture {
 
 impl SyntheticCapture {
     pub fn new(clock: Arc<VirtualClock>) -> Self {
-        Self::with_dimensions(clock, DEFAULT_SYNTHETIC_WIDTH, DEFAULT_SYNTHETIC_HEIGHT, 1.0)
+        Self::with_dimensions(
+            clock,
+            DEFAULT_SYNTHETIC_WIDTH,
+            DEFAULT_SYNTHETIC_HEIGHT,
+            1.0,
+        )
     }
 
     pub fn with_dimensions(
@@ -1133,7 +1142,8 @@ pub fn run_chaos_soak(soak: SoakConfig) -> Result<SoakReport, SimError> {
                             window.set_foreground(false);
                             let events_before = recorder.total_events();
                             let _ = runner.tick()?;
-                            if recorder.total_events() != events_before || recorder.held_count() != 0
+                            if recorder.total_events() != events_before
+                                || recorder.held_count() != 0
                             {
                                 return Err(SimError::SoakInvariantViolation {
                                     seed: soak.seed,
@@ -1350,9 +1360,8 @@ mod tests {
             SimScenario::FocusLoss,
             SimScenario::MidHoldStop,
         ] {
-            let first =
-                run_named_scenario(scenario, AppConfig::default(), DEFAULT_SOAK_SEED, None)
-                    .unwrap();
+            let first = run_named_scenario(scenario, AppConfig::default(), DEFAULT_SOAK_SEED, None)
+                .unwrap();
             let second =
                 run_named_scenario(scenario, AppConfig::default(), DEFAULT_SOAK_SEED, None)
                     .unwrap();

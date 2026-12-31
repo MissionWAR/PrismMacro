@@ -5,9 +5,10 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use prism_core::{ConfigStore, validate_profile_name};
-use prism_protocol::AppConfig;
+use prism_protocol::{AppConfig, LifecycleState};
 use prism_sim_harness::{
-    DEFAULT_SOAK_SEED, MAX_SIM_DURATION_MS, MAX_SIM_TICKS, SimScenario, run_named_scenario,
+    DEFAULT_SOAK_SEED, MAX_SIM_DURATION_MS, MAX_SIM_TICKS, ScenarioReport, SimScenario, SoakConfig,
+    run_chaos_soak, run_named_scenario,
 };
 use tempfile::NamedTempFile;
 
@@ -184,8 +185,31 @@ fn execute_cli(args: &CliArgs) -> Result<Option<String>, String> {
     }
 
     let config = load_cli_config(args.profile.as_deref(), args.config_dir.as_deref())?;
-    let report = run_named_scenario(args.scenario, config, args.seed, args.duration_ms)
+    let report = if args.scenario == SimScenario::ChaosSoak && args.max_ticks.is_some() {
+        let soak = run_chaos_soak(SoakConfig {
+            seed: args.seed,
+            duration_ms: args.duration_ms.unwrap_or(60_000),
+            max_ticks: args.max_ticks.unwrap_or(MAX_SIM_TICKS),
+            config,
+            ..SoakConfig::default()
+        })
         .map_err(|err| err.to_string())?;
+        ScenarioReport {
+            scenario: SimScenario::ChaosSoak,
+            seed: soak.seed,
+            final_lifecycle: LifecycleState::Idle,
+            final_virtual_ms: soak.final_virtual_ms,
+            tick_count: soak.tick_count,
+            total_events: soak.total_events,
+            final_held_keys: soak.final_held_keys,
+            peak_held_keys: soak.peak_held_keys,
+            trace_sha256: soak.trace_sha256,
+            timeline: Vec::new(),
+        }
+    } else {
+        run_named_scenario(args.scenario, config, args.seed, args.duration_ms)
+            .map_err(|err| err.to_string())?
+    };
     let json = serde_json::to_string_pretty(&report)
         .map_err(|err| format!("failed to serialize scenario report: {err}"))?;
 
@@ -217,7 +241,6 @@ mod tests {
     use std::fs;
 
     use prism_core::ConfigStore;
-    use prism_sim_harness::ScenarioReport;
     use tempfile::TempDir;
 
     use super::*;
@@ -311,7 +334,10 @@ mod tests {
         ])
         .unwrap();
         let stdout = execute_cli(&args_ok).expect("valid --output invocation should succeed");
-        assert!(stdout.is_none(), "writing to --output should not echo stdout");
+        assert!(
+            stdout.is_none(),
+            "writing to --output should not echo stdout"
+        );
 
         let written = fs::read_to_string(&out_path).expect("timeline.json should exist");
         let parsed: ScenarioReport =
@@ -358,5 +384,27 @@ mod tests {
             let res = validate_output_path(&symlink_path);
             assert!(res.is_err(), "expected symlink output path to be rejected");
         }
+    }
+
+    #[test]
+    fn prism_sim_cli_chaos_soak_honors_max_ticks_and_duration_ms() {
+        let args = CliArgs::try_parse_from([
+            "prism-sim",
+            "--scenario",
+            "chaos-soak",
+            "--duration-ms",
+            "10000",
+            "--max-ticks",
+            "25",
+        ])
+        .unwrap();
+        let json = execute_cli(&args)
+            .expect("chaos-soak CLI invocation should succeed")
+            .expect("expected stdout JSON when --output is omitted");
+        let parsed: ScenarioReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.scenario, SimScenario::ChaosSoak);
+        assert_eq!(parsed.tick_count, 25);
+        assert_eq!(parsed.final_held_keys, 0);
+        assert_eq!(parsed.trace_sha256.len(), 64);
     }
 }
