@@ -240,7 +240,11 @@ pub fn apply_night_tint(
 
     let mut out = frame.clone();
     for px in out.bgra_pixels.as_chunks_mut::<4>().0 {
-        let b = clamp_u8(f32::from(px[0]) * b_mult + params.blue_boost);
+        // Weight additive moonlight blue boost quadratically by pixel value so daytime scenes
+        // gain a cool blue night cast while dark neutral UI tracks/borders keep low saturation.
+        let max_norm = f32::from(px[0].max(px[1]).max(px[2])) / 255.0;
+        let blue_boost = params.blue_boost * max_norm * max_norm;
+        let b = clamp_u8(f32::from(px[0]) * b_mult + blue_boost);
         let g = clamp_u8(f32::from(px[1]) * g_mult);
         let r = clamp_u8(f32::from(px[2]) * r_mult);
         px[0] = b;

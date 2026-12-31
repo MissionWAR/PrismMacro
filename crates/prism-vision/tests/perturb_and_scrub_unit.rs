@@ -220,8 +220,8 @@ fn encode_rgba_png(path: &Path, img: &RgbaImage) {
     let encoder = PngEncoder::new(&mut bytes);
     encoder
         .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
-        .unwrap();
-    fs::write(path, bytes).unwrap();
+        .expect("PNG encoding should succeed for synthetic RGBA test image");
+    fs::write(path, bytes).expect("writing synthetic PNG fixture should succeed");
 }
 
 /// Builds a minimal valid PNG header with an IHDR chunk declaring `width x height` so
@@ -239,7 +239,7 @@ fn build_minimal_png_ihdr_bytes(width: u32, height: u32) -> Vec<u8> {
         !crc
     }
 
-    let mut out = Vec::with_capacity(45);
+    let mut out = Vec::with_capacity(57);
     out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     let mut ihdr = Vec::with_capacity(17);
     ihdr.extend_from_slice(b"IHDR");
@@ -249,6 +249,10 @@ fn build_minimal_png_ihdr_bytes(width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&13u32.to_be_bytes());
     out.extend_from_slice(&ihdr);
     out.extend_from_slice(&crc32_ieee(&ihdr).to_be_bytes());
+    // Minimal IDAT marker so PNG header parser reaches image info before IEND without allocating pixels
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&crc32_ieee(b"IDAT").to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(b"IEND");
     out.extend_from_slice(&crc32_ieee(b"IEND").to_be_bytes());
@@ -299,9 +303,8 @@ fn pii_scrubber_opaque_masks_chat_and_leaderboard_across_all_d04_resolutions_and
         fill_rect(&mut frame, raw_lb, SENTINEL_BGRA);
 
         // Fail-first check BEFORE scrubbing
-        assert_eq!(
-            verify_frame_pii_zones_masked(&frame, &profile, &caller_cfg).unwrap(),
-            false,
+        assert!(
+            !verify_frame_pii_zones_masked(&frame, &profile, &caller_cfg).unwrap(),
             "unscrubbed frame at {w}x{h}@{dpi} must fail PII verification"
         );
 
@@ -313,9 +316,8 @@ fn pii_scrubber_opaque_masks_chat_and_leaderboard_across_all_d04_resolutions_and
         assert_eq!(frame_report.chat_rect, padded_chat);
         assert_eq!(frame_report.leaderboard_rect, padded_lb);
         assert!(frame_report.masked_pixel_count >= padded_chat.area() + padded_lb.area());
-        assert_eq!(
+        assert!(
             verify_frame_pii_zones_masked(&scrubbed_frame, &profile, &caller_cfg).unwrap(),
-            true,
             "scrubbed frame at {w}x{h}@{dpi} must pass 100% opaque PII verification"
         );
 
@@ -342,18 +344,16 @@ fn pii_scrubber_opaque_masks_chat_and_leaderboard_across_all_d04_resolutions_and
         let chat_leak_idx =
             ((padded_chat.y as usize) * (w as usize) + (padded_chat.x as usize)) * 4;
         scrubbed_frame.bgra_pixels[chat_leak_idx + 3] = 254;
-        assert_eq!(
-            verify_frame_pii_zones_masked(&scrubbed_frame, &profile, &caller_cfg).unwrap(),
-            false,
+        assert!(
+            !verify_frame_pii_zones_masked(&scrubbed_frame, &profile, &caller_cfg).unwrap(),
             "1 semi-transparent pixel inside chat zone must fail verification"
         );
         scrubbed_frame.bgra_pixels[chat_leak_idx + 3] = 255;
 
         let lb_leak_idx = ((padded_lb.y as usize) * (w as usize) + (padded_lb.x as usize)) * 4;
         scrubbed_frame.bgra_pixels[lb_leak_idx] = 255;
-        assert_eq!(
-            verify_frame_pii_zones_masked(&scrubbed_frame, &profile, &caller_cfg).unwrap(),
-            false,
+        assert!(
+            !verify_frame_pii_zones_masked(&scrubbed_frame, &profile, &caller_cfg).unwrap(),
             "1 unmasked pixel inside leaderboard zone must fail verification"
         );
 
@@ -362,28 +362,19 @@ fn pii_scrubber_opaque_masks_chat_and_leaderboard_across_all_d04_resolutions_and
         fill_rgba_rect(&mut rgba_img, raw_chat, SENTINEL_RGBA);
         fill_rgba_rect(&mut rgba_img, raw_lb, SENTINEL_RGBA);
 
-        assert_eq!(
-            verify_rgba_pii_zones_masked(&rgba_img, dpi, &profile, &caller_cfg).unwrap(),
-            false
-        );
+        assert!(!verify_rgba_pii_zones_masked(&rgba_img, dpi, &profile, &caller_cfg).unwrap());
 
         let (mut scrubbed_rgba, rgba_report) =
             scrub_rgba_image(&rgba_img, dpi, &profile, &caller_cfg).unwrap();
         assert_eq!(rgba_report.mask_rgba, expected_mask_rgba);
         assert_eq!(rgba_report.chat_rect, padded_chat);
         assert_eq!(rgba_report.leaderboard_rect, padded_lb);
-        assert_eq!(
-            verify_rgba_pii_zones_masked(&scrubbed_rgba, dpi, &profile, &caller_cfg).unwrap(),
-            true
-        );
+        assert!(verify_rgba_pii_zones_masked(&scrubbed_rgba, dpi, &profile, &caller_cfg).unwrap());
         assert_eq!(scrubbed_rgba.get_pixel(cx, cy).0, CENTER_SAFE_RGBA);
 
         // Single-pixel leak inside leaderboard zone flips verifier to false
         scrubbed_rgba.put_pixel(padded_lb.x, padded_lb.y, Rgba(SENTINEL_RGBA));
-        assert_eq!(
-            verify_rgba_pii_zones_masked(&scrubbed_rgba, dpi, &profile, &caller_cfg).unwrap(),
-            false
-        );
+        assert!(!verify_rgba_pii_zones_masked(&scrubbed_rgba, dpi, &profile, &caller_cfg).unwrap());
     }
 }
 
@@ -542,10 +533,7 @@ fn scrub_png_file_writes_atomically_and_passes_roundtrip_pii_verification() {
 
     // Decode written PNG and mechanically verify 100% opaque masking and untouched non-PII center
     let decoded = image::open(&output_path).unwrap().to_rgba8();
-    assert_eq!(
-        verify_rgba_pii_zones_masked(&decoded, dpi, &profile, &cfg).unwrap(),
-        true
-    );
+    assert!(verify_rgba_pii_zones_masked(&decoded, dpi, &profile, &cfg).unwrap());
     assert_eq!(decoded.get_pixel(w / 2, h / 2).0, CENTER_SAFE_RGBA);
 
     for rect in [report.chat_rect, report.leaderboard_rect] {
