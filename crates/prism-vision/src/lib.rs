@@ -6,7 +6,10 @@ pub mod profile;
 pub mod viewport;
 
 pub use color::Hsv;
-pub use ocr::{OcrModelPaths, RecognizedLine, StubTextRecognizer, TextRecognizer};
+pub use ocr::{
+    OcrModelPaths, OcrsRecognizer, PreprocessConfig, RecognizedLine, StubTextRecognizer,
+    TextRecognizer,
+};
 pub use profile::{
     AnchorKind, HueRange, MAX_VISION_TOML_BYTES, NormalizedRoi, RoiId,
     VISION_PROFILE_SCHEMA_VERSION, VisionProfile,

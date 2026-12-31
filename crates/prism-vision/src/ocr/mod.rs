@@ -1,11 +1,16 @@
 //! Offline OCR port abstraction, hardened `.rten` model loading, preprocessing, and BSS dictionary.
 
 pub mod model_loader;
+pub mod ocrs_recognizer;
 
 pub use model_loader::{
     DETECTION_MODEL_FILENAME, DETECTION_MODEL_SHA256, LazyOcrEngine, MAX_MODEL_FILE_BYTES,
     OcrModelPaths, RECOGNITION_MODEL_FILENAME, RECOGNITION_MODEL_SHA256, load_verified_rten_model,
     read_verified_model_bytes, sha256_hex,
+};
+pub use ocrs_recognizer::{
+    MAX_PREPROCESSED_AXIS_PX, OcrsRecognizer, PreprocessConfig, PreprocessedImage,
+    map_rect_to_input, preprocess_for_ocr,
 };
 
 use std::sync::atomic::{AtomicUsize, Ordering};
