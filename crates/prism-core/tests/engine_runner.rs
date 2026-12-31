@@ -858,6 +858,7 @@ fn engine_runner_ipc_error_conversion_is_sanitized() {
                 action: "pause",
             },
             IpcErrorCode::InvalidState,
+            None,
         ),
         (
             EngineError::UnsupportedStrategyVersion {
@@ -866,18 +867,54 @@ fn engine_runner_ipc_error_conversion_is_sanitized() {
                 expected: PLUGIN_API_VERSION,
             },
             IpcErrorCode::InternalError,
+            Some("strategy=plugin.v99 found_api_version=99 expected_api_version=1"),
+        ),
+        (
+            EngineError::UnsupportedStrategyVersion {
+                strategy_id: "C:\\Users\\alice\\plugin".to_owned(),
+                found: 2,
+                expected: PLUGIN_API_VERSION,
+            },
+            IpcErrorCode::InternalError,
+            Some("strategy=unknown found_api_version=2 expected_api_version=1"),
+        ),
+        (
+            EngineError::Capture(CaptureError::WindowNotFound),
+            IpcErrorCode::BackendUnavailable,
+            Some("reason=window_not_found"),
         ),
         (
             EngineError::Capture(CaptureError::CaptureFailed(
                 "C:\\internal\\driver\\panic_trace".to_owned(),
             )),
             IpcErrorCode::BackendUnavailable,
+            Some("reason=capture_failed"),
+        ),
+        (
+            EngineError::Capture(CaptureError::Unsupported(
+                "/home/alice/dxgi_panic".to_owned(),
+            )),
+            IpcErrorCode::BackendUnavailable,
+            Some("reason=unsupported"),
+        ),
+        (
+            EngineError::Window(WindowError::WindowNotFound),
+            IpcErrorCode::BackendUnavailable,
+            Some("reason=window_not_found"),
         ),
         (
             EngineError::Window(WindowError::FocusFailed(
                 "C:\\Windows\\System32\\user32.dll".to_owned(),
             )),
             IpcErrorCode::BackendUnavailable,
+            Some("reason=focus_failed"),
+        ),
+        (
+            EngineError::Window(WindowError::Unsupported(
+                "C:\\Users\\bob\\win32.rs:12 panic".to_owned(),
+            )),
+            IpcErrorCode::BackendUnavailable,
+            Some("reason=unsupported"),
         ),
         (
             EngineError::Vision(VisionError::InvalidFrameDimensions {
@@ -885,29 +922,64 @@ fn engine_runner_ipc_error_conversion_is_sanitized() {
                 height: 0,
             }),
             IpcErrorCode::InternalError,
+            Some("reason=invalid_frame_dimensions width=0 height=0"),
+        ),
+        (
+            EngineError::Vision(VisionError::InvalidPixelBufferLen {
+                expected: 16,
+                actual: 4,
+            }),
+            IpcErrorCode::InternalError,
+            Some("reason=invalid_pixel_buffer_len expected=16 actual=4"),
+        ),
+        (
+            EngineError::Input(InputError::DeviceBusy),
+            IpcErrorCode::InternalError,
+            Some("reason=device_busy"),
+        ),
+        (
+            EngineError::Input(InputError::InvalidCoordinate(
+                "C:\\Users\\secret\\coords.txt".to_owned(),
+            )),
+            IpcErrorCode::InternalError,
+            Some("reason=invalid_coordinate"),
         ),
         (
             EngineError::Input(InputError::SynthesisFailed(
                 "panic at crates/prism-core/src/input.rs:42".to_owned(),
             )),
             IpcErrorCode::InternalError,
+            Some("reason=synthesis_failed"),
+        ),
+        (
+            EngineError::Input(InputError::Unsupported("/tmp/sendinput_panic".to_owned())),
+            IpcErrorCode::InternalError,
+            Some("reason=unsupported"),
         ),
     ];
 
-    for (err, expected_code) in cases {
+    for (err, expected_code, expected_details) in cases {
         let ipc: IpcError = err.into();
         assert_eq!(ipc.code, expected_code);
+        assert_eq!(ipc.details.as_deref(), expected_details);
         assert!(
             !ipc.message.trim().is_empty(),
             "user-facing IPC message must be non-empty"
         );
-        assert!(
-            !ipc.message.contains("C:\\")
-                && !ipc.message.contains("/src/")
-                && !ipc.message.contains("panic"),
-            "user-facing message must not expose raw paths or panic traces: {}",
-            ipc.message
-        );
+        for (field, value) in [
+            ("message", ipc.message.as_str()),
+            ("details", ipc.details.as_deref().unwrap_or("")),
+        ] {
+            assert!(
+                !value.contains("C:\\")
+                    && !value.contains("/src/")
+                    && !value.contains("/home/")
+                    && !value.contains("/tmp/")
+                    && !value.contains("user32.dll")
+                    && !value.contains("panic"),
+                "IPC {field} must not expose raw paths, DLL names, or panic traces: {value}"
+            );
+        }
     }
 }
 

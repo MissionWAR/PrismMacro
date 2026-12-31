@@ -58,6 +58,55 @@ pub enum EngineError {
     Window(#[from] WindowError),
 }
 
+fn sanitize_strategy_id(raw: &str) -> &str {
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        raw
+    } else {
+        "unknown"
+    }
+}
+
+fn capture_error_detail(err: &CaptureError) -> &'static str {
+    match err {
+        CaptureError::WindowNotFound => "reason=window_not_found",
+        CaptureError::CaptureFailed(_) => "reason=capture_failed",
+        CaptureError::Unsupported(_) => "reason=unsupported",
+    }
+}
+
+fn window_error_detail(err: &WindowError) -> &'static str {
+    match err {
+        WindowError::WindowNotFound => "reason=window_not_found",
+        WindowError::FocusFailed(_) => "reason=focus_failed",
+        WindowError::Unsupported(_) => "reason=unsupported",
+    }
+}
+
+fn vision_error_detail(err: &VisionError) -> String {
+    match err {
+        VisionError::InvalidFrameDimensions { width, height } => {
+            format!("reason=invalid_frame_dimensions width={width} height={height}")
+        }
+        VisionError::InvalidPixelBufferLen { expected, actual } => {
+            format!("reason=invalid_pixel_buffer_len expected={expected} actual={actual}")
+        }
+    }
+}
+
+fn input_error_detail(err: &InputError) -> &'static str {
+    match err {
+        InputError::DeviceBusy => "reason=device_busy",
+        InputError::InvalidCoordinate(_) => "reason=invalid_coordinate",
+        InputError::SynthesisFailed(_) => "reason=synthesis_failed",
+        InputError::Unsupported(_) => "reason=unsupported",
+    }
+}
+
 impl From<EngineError> for IpcError {
     fn from(err: EngineError) -> Self {
         match err {
@@ -74,28 +123,29 @@ impl From<EngineError> for IpcError {
                 "The selected gathering strategy is incompatible with this version of Prism Macro.",
             )
             .with_details(format!(
-                "strategy={strategy_id} found_api_version={found} expected_api_version={expected}"
+                "strategy={} found_api_version={found} expected_api_version={expected}",
+                sanitize_strategy_id(&strategy_id)
             )),
             EngineError::Capture(cause) => IpcError::new(
                 IpcErrorCode::BackendUnavailable,
                 "Unable to capture a frame from the Roblox game window.",
             )
-            .with_details(cause.to_string()),
+            .with_details(capture_error_detail(&cause)),
             EngineError::Window(cause) => IpcError::new(
                 IpcErrorCode::BackendUnavailable,
                 "Unable to access the Roblox game window.",
             )
-            .with_details(cause.to_string()),
+            .with_details(window_error_detail(&cause)),
             EngineError::Vision(cause) => IpcError::new(
                 IpcErrorCode::InternalError,
                 "Unable to analyze the captured game frame.",
             )
-            .with_details(cause.to_string()),
+            .with_details(vision_error_detail(&cause)),
             EngineError::Input(cause) => IpcError::new(
                 IpcErrorCode::InternalError,
                 "Unable to dispatch macro input safely.",
             )
-            .with_details(cause.to_string()),
+            .with_details(input_error_detail(&cause)),
         }
     }
 }
