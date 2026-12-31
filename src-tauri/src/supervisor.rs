@@ -1,19 +1,39 @@
 //! Background macro supervision, `<= 10 Hz` snapshot throttling, `--dry-run` / `Win32AdapterStub`
 //! engine orchestration, and `ConfigStore` profile CRUD (`D-09`, `D-13`, `D-14`, `D-15`).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use prism_core::ConfigStore;
+use prism_core::{ConfigStore, EngineError, EngineRunner, EngineTickReport, SafeInputController};
+use prism_platform_win32::Win32AdapterStub;
+use prism_plugins_api::StubGatherStrategy;
+use prism_ports::RunSignal;
+#[cfg(test)]
 use prism_ports::SignalState;
 use prism_protocol::{
-    AppConfig, EngineSnapshot, IpcError, IpcErrorCode, LogEvent, RunMode, SNAPSHOT_MIN_INTERVAL_MS,
+    AppConfig, DEFAULT_PROFILE_NAME, EngineSnapshot, IpcError, IpcErrorCode, LifecycleState,
+    LogEvent, LogLevel, MacroCommand, RunMode, SNAPSHOT_MIN_INTERVAL_MS,
 };
 #[cfg(test)]
 use prism_sim_harness::RecorderHandle;
+use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention};
+use prism_vision::StubVisionPipeline;
 
 /// Default wall-clock pacing interval for the dry-run worker loop (`100ms` = `10 Hz`).
 pub const DRY_RUN_TICK_PACE_MS: u64 = SNAPSHOT_MIN_INTERVAL_MS;
+
+const LOG_TARGET_SUPERVISOR: &str = "prism_app::supervisor";
+
+type LiveStubEngine = EngineRunner<
+    Win32AdapterStub,
+    Win32AdapterStub,
+    Win32AdapterStub,
+    Win32AdapterStub,
+    StubVisionPipeline,
+    StubGatherStrategy,
+>;
 
 /// Sink abstraction decoupling [`MacroSupervisor`] broadcasts from `tauri::AppHandle`
 /// so throttling, lifecycle emissions, and shutdown verify headlessly in `cargo test`.
@@ -29,7 +49,9 @@ pub trait TelemetrySink: Send + Sync {
 /// transitions through immediately.
 #[derive(Debug, Clone)]
 pub struct SnapshotThrottle {
-    _min_interval: Duration,
+    min_interval: Duration,
+    last_emitted_at: Option<Instant>,
+    last_lifecycle: Option<LifecycleState>,
 }
 
 impl SnapshotThrottle {
@@ -37,24 +59,224 @@ impl SnapshotThrottle {
     /// same-lifecycle snapshot broadcasts.
     pub fn new(min_interval_ms: u64) -> Self {
         Self {
-            _min_interval: Duration::from_millis(min_interval_ms),
+            min_interval: Duration::from_millis(min_interval_ms),
+            last_emitted_at: None,
+            last_lifecycle: None,
         }
     }
 
-    /// Returns `true` when `snapshot` should be emitted at `now`.
-    pub fn should_emit_at(&mut self, _snapshot: &EngineSnapshot, _now: Instant) -> bool {
-        false
+    /// Returns `true` when `snapshot` should be emitted at `now`, updating the watermark.
+    ///
+    /// Lifecycle transitions always pass immediately regardless of elapsed time.
+    pub fn should_emit_at(&mut self, snapshot: &EngineSnapshot, now: Instant) -> bool {
+        let lifecycle_changed = self.last_lifecycle != Some(snapshot.lifecycle);
+        let interval_elapsed = match self.last_emitted_at {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.min_interval,
+        };
+
+        if lifecycle_changed || interval_elapsed {
+            self.last_emitted_at = Some(now);
+            self.last_lifecycle = Some(snapshot.lifecycle);
+            true
+        } else {
+            false
+        }
     }
 
-    /// Marks `snapshot` as emitted at `now` for explicit command or profile updates.
-    pub fn force_emit_at(&mut self, _snapshot: &EngineSnapshot, _now: Instant) {}
+    /// Records an explicit command or profile update emission at `now`.
+    pub fn force_emit_at(&mut self, snapshot: &EngineSnapshot, now: Instant) {
+        self.last_emitted_at = Some(now);
+        self.last_lifecycle = Some(snapshot.lifecycle);
+    }
+}
+
+enum SupervisorEngine {
+    DryRun(Box<DryRunBundle>),
+    Live(Box<LiveStubEngine>),
+}
+
+impl SupervisorEngine {
+    fn new(run_mode: RunMode, config: AppConfig) -> Result<Self, EngineError> {
+        match run_mode {
+            RunMode::DryRun => {
+                // Streaming zero-retention mode prevents unbounded RAM growth during long
+                // interactive dry-run sessions (T-01-20).
+                let bundle = build_dry_run_runner_with_retention(config, false)?;
+                Ok(Self::DryRun(Box::new(bundle)))
+            }
+            RunMode::Live => {
+                let clock = Arc::new(Win32AdapterStub::new());
+                let input = SafeInputController::new(Win32AdapterStub::new(), clock);
+                let runner = EngineRunner::new(
+                    input,
+                    Win32AdapterStub::new(),
+                    Win32AdapterStub::new(),
+                    StubVisionPipeline::new(),
+                    StubGatherStrategy::new(),
+                    config,
+                    RunMode::Live,
+                )?;
+                Ok(Self::Live(Box::new(runner)))
+            }
+        }
+    }
+
+    fn snapshot(&self) -> EngineSnapshot {
+        match self {
+            Self::DryRun(bundle) => bundle.runner.snapshot(),
+            Self::Live(runner) => runner.snapshot(),
+        }
+    }
+
+    fn signal(&self) -> Arc<RunSignal> {
+        match self {
+            Self::DryRun(bundle) => bundle.runner.signal(),
+            Self::Live(runner) => runner.signal(),
+        }
+    }
+
+    fn apply_command(&mut self, cmd: MacroCommand) -> Result<EngineSnapshot, EngineError> {
+        match self {
+            Self::DryRun(bundle) => bundle.runner.apply_command(cmd),
+            Self::Live(runner) => runner.apply_command(cmd),
+        }
+    }
+
+    fn tick(&mut self) -> Result<EngineTickReport, EngineError> {
+        match self {
+            Self::DryRun(bundle) => bundle.runner.tick(),
+            Self::Live(runner) => runner.tick(),
+        }
+    }
+
+    fn lifecycle(&self) -> LifecycleState {
+        match self {
+            Self::DryRun(bundle) => bundle.runner.lifecycle(),
+            Self::Live(runner) => runner.lifecycle(),
+        }
+    }
+
+    #[cfg(test)]
+    fn dry_run_recorder(&self) -> Option<RecorderHandle> {
+        match self {
+            Self::DryRun(bundle) => Some(bundle.recorder.clone()),
+            Self::Live(_) => None,
+        }
+    }
+}
+
+struct SupervisorState {
+    engine: SupervisorEngine,
+    config_store: ConfigStore,
+    throttle: SnapshotThrottle,
+}
+
+struct SupervisorShared {
+    state: Mutex<SupervisorState>,
+    wakeup: Condvar,
+    shutdown: AtomicBool,
+    is_running: AtomicBool,
+    signal: Arc<RunSignal>,
+    sink: Arc<dyn TelemetrySink>,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn worker_loop(shared: Arc<SupervisorShared>) {
+    let pace = Duration::from_millis(DRY_RUN_TICK_PACE_MS);
+
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Wait without busy-spinning while Idle or Paused.
+        {
+            let mut guard = lock_unpoisoned(&shared.state);
+            while !shared.shutdown.load(Ordering::Acquire)
+                && guard.engine.lifecycle() != LifecycleState::Running
+            {
+                guard = shared
+                    .wakeup
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+        }
+
+        // Execute one engine tick under lock, then drop lock before emitting telemetry.
+        let mut emit_snapshot: Option<EngineSnapshot> = None;
+        let mut emit_logs: Vec<LogEvent> = Vec::new();
+        {
+            let mut guard = lock_unpoisoned(&shared.state);
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            if guard.engine.lifecycle() == LifecycleState::Running {
+                match guard.engine.tick() {
+                    Ok(report) => {
+                        if report.snapshot.lifecycle != LifecycleState::Running {
+                            shared.is_running.store(false, Ordering::Release);
+                        }
+                        if guard
+                            .throttle
+                            .should_emit_at(&report.snapshot, Instant::now())
+                        {
+                            emit_snapshot = Some(report.snapshot);
+                        }
+                        emit_logs = report.logs;
+                    }
+                    Err(engine_err) => {
+                        let ipc_err = IpcError::from(engine_err);
+                        let snapshot = guard
+                            .engine
+                            .apply_command(MacroCommand::Stop)
+                            .unwrap_or_else(|_| guard.engine.snapshot());
+                        shared.is_running.store(false, Ordering::Release);
+                        guard.throttle.force_emit_at(&snapshot, Instant::now());
+                        emit_logs.push(LogEvent::new(
+                            snapshot.virtual_ms,
+                            LogLevel::Error,
+                            LOG_TARGET_SUPERVISOR,
+                            ipc_err.message,
+                        ));
+                        emit_snapshot = Some(snapshot);
+                    }
+                }
+            }
+        }
+
+        for log in &emit_logs {
+            shared.sink.emit_log(log);
+        }
+        if let Some(snapshot) = &emit_snapshot {
+            shared.sink.emit_snapshot(snapshot);
+        }
+
+        // Pace the next tick using Condvar::wait_timeout (zero std::thread::sleep) so Stop,
+        // Pause, and Drop wake immediately.
+        let guard = lock_unpoisoned(&shared.state);
+        if !shared.shutdown.load(Ordering::Acquire)
+            && guard.engine.lifecycle() == LifecycleState::Running
+            && !shared.signal.is_interrupted()
+        {
+            let _ = shared
+                .wakeup
+                .wait_timeout(guard, pace)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 /// Thread-safe backend supervisor managing engine execution, throttled telemetry, and profiles.
 pub struct MacroSupervisor {
-    _run_mode: RunMode,
-    _config_store: ConfigStore,
-    _sink: Arc<dyn TelemetrySink>,
+    shared: Arc<SupervisorShared>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl MacroSupervisor {
@@ -65,85 +287,225 @@ impl MacroSupervisor {
         config_store: ConfigStore,
         sink: Arc<dyn TelemetrySink>,
     ) -> Result<Self, IpcError> {
+        let initial_config = config_store
+            .load_or_default(DEFAULT_PROFILE_NAME)
+            .unwrap_or_default();
+
+        let engine = SupervisorEngine::new(run_mode, initial_config)?;
+        let signal = engine.signal();
+        let shared = Arc::new(SupervisorShared {
+            state: Mutex::new(SupervisorState {
+                engine,
+                config_store,
+                throttle: SnapshotThrottle::new(SNAPSHOT_MIN_INTERVAL_MS),
+            }),
+            wakeup: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            is_running: AtomicBool::new(false),
+            signal,
+            sink,
+        });
+
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("prism-macro-worker".to_owned())
+            .spawn(move || worker_loop(worker_shared))
+            .map_err(|err| {
+                IpcError::new(
+                    IpcErrorCode::InternalError,
+                    "Unable to start the background macro worker thread.",
+                )
+                .with_details(err.kind().to_string())
+            })?;
+
         Ok(Self {
-            _run_mode: run_mode,
-            _config_store: config_store,
-            _sink: sink,
+            shared,
+            worker: Some(worker),
         })
     }
 
     /// Returns the latest immutable [`EngineSnapshot`].
     pub fn get_snapshot(&self) -> Result<EngineSnapshot, IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+        let guard = lock_unpoisoned(&self.shared.state);
+        Ok(guard.engine.snapshot())
     }
 
     /// Transitions `Idle -> Running` and wakes the background worker.
     pub fn start_macro(&self) -> Result<EngineSnapshot, IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+        let snapshot = {
+            let mut guard = lock_unpoisoned(&self.shared.state);
+            let snapshot = guard.engine.apply_command(MacroCommand::Start)?;
+            self.shared.is_running.store(true, Ordering::Release);
+            guard.throttle.force_emit_at(&snapshot, Instant::now());
+            self.shared.wakeup.notify_all();
+            snapshot
+        };
+
+        self.shared.sink.emit_snapshot(&snapshot);
+        self.shared.sink.emit_log(&LogEvent::new(
+            snapshot.virtual_ms,
+            LogLevel::Info,
+            LOG_TARGET_SUPERVISOR,
+            "Macro started.",
+        ));
+        Ok(snapshot)
     }
 
     /// Transitions `Running -> Paused`, interrupts `RunSignal`, and releases all held inputs.
     pub fn pause_macro(&self) -> Result<EngineSnapshot, IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+        if self
+            .shared
+            .is_running
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidState,
+                "Cannot pause macro unless it is currently running.",
+            ));
+        }
+
+        // Interrupt any active wait before taking the state mutex.
+        self.shared.signal.request_pause();
+        self.shared.wakeup.notify_all();
+
+        let snapshot = {
+            let mut guard = lock_unpoisoned(&self.shared.state);
+            let snapshot = match guard.engine.lifecycle() {
+                LifecycleState::Running => guard.engine.apply_command(MacroCommand::Pause)?,
+                LifecycleState::Paused => {
+                    // Worker already observed SignalState::Paused inside tick() and released
+                    // all held keys cleanly.
+                    guard.engine.snapshot()
+                }
+                LifecycleState::Idle | LifecycleState::Starting | LifecycleState::Stopping => {
+                    self.shared.signal.request_stop();
+                    return Err(IpcError::new(
+                        IpcErrorCode::InvalidState,
+                        "Cannot pause macro because it is no longer running.",
+                    ));
+                }
+            };
+            self.shared.is_running.store(false, Ordering::Release);
+            guard.throttle.force_emit_at(&snapshot, Instant::now());
+            snapshot
+        };
+
+        self.shared.sink.emit_snapshot(&snapshot);
+        self.shared.sink.emit_log(&LogEvent::new(
+            snapshot.virtual_ms,
+            LogLevel::Info,
+            LOG_TARGET_SUPERVISOR,
+            "Macro paused.",
+        ));
+        Ok(snapshot)
     }
 
     /// Transitions `Paused -> Running` and wakes the background worker.
     pub fn resume_macro(&self) -> Result<EngineSnapshot, IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+        let snapshot = {
+            let mut guard = lock_unpoisoned(&self.shared.state);
+            let snapshot = guard.engine.apply_command(MacroCommand::Resume)?;
+            self.shared.is_running.store(true, Ordering::Release);
+            guard.throttle.force_emit_at(&snapshot, Instant::now());
+            self.shared.wakeup.notify_all();
+            snapshot
+        };
+
+        self.shared.sink.emit_snapshot(&snapshot);
+        self.shared.sink.emit_log(&LogEvent::new(
+            snapshot.virtual_ms,
+            LogLevel::Info,
+            LOG_TARGET_SUPERVISOR,
+            "Macro resumed.",
+        ));
+        Ok(snapshot)
     }
 
     /// Emergency or normal stop: interrupts `RunSignal`, releases all held inputs, returns `Idle`.
     pub fn stop_macro(&self) -> Result<EngineSnapshot, IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+        self.shared.is_running.store(false, Ordering::Release);
+        self.shared.signal.request_stop();
+        self.shared.wakeup.notify_all();
+
+        let snapshot = {
+            let mut guard = lock_unpoisoned(&self.shared.state);
+            let snapshot = guard.engine.apply_command(MacroCommand::Stop)?;
+            self.shared.is_running.store(false, Ordering::Release);
+            guard.throttle.force_emit_at(&snapshot, Instant::now());
+            snapshot
+        };
+
+        self.shared.sink.emit_snapshot(&snapshot);
+        self.shared.sink.emit_log(&LogEvent::new(
+            snapshot.virtual_ms,
+            LogLevel::Info,
+            LOG_TARGET_SUPERVISOR,
+            "Macro stopped.",
+        ));
+        Ok(snapshot)
     }
 
     /// Lists all persisted profile names from [`ConfigStore`].
     pub fn list_profiles(&self) -> Result<Vec<String>, IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+        let guard = lock_unpoisoned(&self.shared.state);
+        Ok(guard.config_store.list_profiles()?)
     }
 
     /// Loads a validated profile from [`ConfigStore`], applies it to the engine, and emits a snapshot.
-    pub fn load_profile(&self, _name: &str) -> Result<AppConfig, IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+    pub fn load_profile(&self, name: &str) -> Result<AppConfig, IpcError> {
+        let (config, snapshot) = {
+            let mut guard = lock_unpoisoned(&self.shared.state);
+            let config = guard.config_store.load_profile(name)?;
+            let snapshot = guard
+                .engine
+                .apply_command(MacroCommand::UpdateConfig(config.clone()))?;
+            guard.throttle.force_emit_at(&snapshot, Instant::now());
+            (config, snapshot)
+        };
+
+        self.shared.sink.emit_snapshot(&snapshot);
+        self.shared.sink.emit_log(&LogEvent::new(
+            snapshot.virtual_ms,
+            LogLevel::Info,
+            LOG_TARGET_SUPERVISOR,
+            format!("Loaded profile '{}'.", config.profile_name),
+        ));
+        Ok(config)
     }
 
     /// Atomically persists a validated profile via [`ConfigStore`] without returning host paths.
-    pub fn save_profile(&self, _name: &str, _config: &AppConfig) -> Result<(), IpcError> {
-        Err(IpcError::new(
-            IpcErrorCode::InternalError,
-            "supervisor not yet implemented",
-        ))
+    pub fn save_profile(&self, name: &str, config: &AppConfig) -> Result<(), IpcError> {
+        let guard = lock_unpoisoned(&self.shared.state);
+        let _saved_path = guard.config_store.save_profile(name, config)?;
+        Ok(())
     }
 
     #[cfg(test)]
     pub(crate) fn signal_state(&self) -> SignalState {
-        SignalState::Running
+        self.shared.signal.state()
     }
 
     #[cfg(test)]
     pub(crate) fn dry_run_recorder(&self) -> Option<RecorderHandle> {
-        None
+        let guard = lock_unpoisoned(&self.shared.state);
+        guard.engine.dry_run_recorder()
+    }
+}
+
+impl Drop for MacroSupervisor {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.is_running.store(false, Ordering::Release);
+        self.shared.signal.request_stop();
+        self.shared.wakeup.notify_all();
+
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+
+        let mut guard = lock_unpoisoned(&self.shared.state);
+        let _ = guard.engine.apply_command(MacroCommand::Stop);
     }
 }
 
@@ -151,7 +513,8 @@ impl MacroSupervisor {
 mod tests {
     use std::sync::{Condvar, Mutex};
 
-    use prism_protocol::{DEFAULT_GATHER_STRATEGY_ID, LifecycleState, LogLevel};
+    use prism_plugins_api::GatherStrategy;
+    use prism_protocol::{LifecycleState, LogLevel};
     use tempfile::TempDir;
 
     use super::*;
@@ -281,7 +644,7 @@ mod tests {
         let started = supervisor.start_macro().unwrap();
         assert_eq!(started.lifecycle, LifecycleState::Running);
         assert!(started.dry_run);
-        assert_eq!(started.active_strategy_id, DEFAULT_GATHER_STRATEGY_ID);
+        assert_eq!(started.active_strategy_id, StubGatherStrategy::new().id());
 
         let reached_ticks = sink.wait_until(Duration::from_secs(3), |rec| {
             rec.snapshots
