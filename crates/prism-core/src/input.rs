@@ -164,21 +164,49 @@ impl<I: InputDriver, C: Clock> SafeInputController<I, C> {
     /// first and releasing all held inputs in LIFO order when interrupted (`D-13`, `T-02-11`).
     pub fn move_mouse_normalized(
         &mut self,
-        _x_norm: f32,
-        _y_norm: f32,
-        _signal: &RunSignal,
+        x_norm: f32,
+        y_norm: f32,
+        signal: &RunSignal,
     ) -> Result<StepOutcome, InputError> {
-        todo!("Task 2 GREEN: implement move_mouse_normalized")
+        if let Some(state) = signal.interrupted_state() {
+            self.release_all_held();
+            return Ok(StepOutcome::Interrupted(state));
+        }
+
+        if !x_norm.is_finite()
+            || !y_norm.is_finite()
+            || !(0.0..=1.0).contains(&x_norm)
+            || !(0.0..=1.0).contains(&y_norm)
+        {
+            return Err(InputError::InvalidCoordinate(format!(
+                "normalized coordinate out of 0.0..=1.0: ({x_norm}, {y_norm})"
+            )));
+        }
+
+        let x = if x_norm == 0.0 { 0.0 } else { x_norm };
+        let y = if y_norm == 0.0 { 0.0 } else { y_norm };
+        self.driver.mouse_move_normalized(x, y)?;
+        Ok(StepOutcome::Completed)
     }
 
     /// Scrolls the mouse wheel by `delta_notches`, checking `signal` first and releasing all
     /// held inputs in LIFO order when interrupted (`D-13`, `T-02-11`).
     pub fn scroll_mouse(
         &mut self,
-        _delta_notches: i32,
-        _signal: &RunSignal,
+        delta_notches: i32,
+        signal: &RunSignal,
     ) -> Result<StepOutcome, InputError> {
-        todo!("Task 2 GREEN: implement scroll_mouse")
+        if let Some(state) = signal.interrupted_state() {
+            self.release_all_held();
+            return Ok(StepOutcome::Interrupted(state));
+        }
+
+        if delta_notches == 0 {
+            return Ok(StepOutcome::Completed);
+        }
+
+        self.driver.mouse_scroll(delta_notches)?;
+        Ok(StepOutcome::Completed)
     }
 
     /// Taps `key` for [`DEFAULT_TAP_DURATION`] (`40ms`) with full interruption protection.
