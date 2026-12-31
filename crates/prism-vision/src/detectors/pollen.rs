@@ -3,9 +3,10 @@
 
 use prism_ports::FrameBuffer;
 
-use crate::HudAnchors;
-use crate::profile::VisionProfile;
+use crate::color::{bgra_pixel_at, bgra_to_hsv, bgra_to_luma, hue_in_range};
+use crate::profile::{HueRange, RoiId, VisionProfile};
 use crate::viewport::ViewportMapper;
+use crate::{HudAnchors, PixelRect};
 
 /// Output of the backpack pollen fill scanline detector.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -15,14 +16,247 @@ pub struct PollenDetectionResult {
     pub bar_present: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColState {
+    Filled,
+    Unfilled,
+    TextGap,
+    Other,
+}
+
+fn collect_interior_sample_rows(roi: PixelRect) -> Vec<u32> {
+    if roi.height <= 4 {
+        return (roi.y..roi.bottom()).collect();
+    }
+
+    let pad = if roi.height >= 6 { 1u32 } else { 0u32 };
+    let y_min = roi.y.saturating_add(pad);
+    let y_max = roi.bottom().saturating_sub(pad);
+    if y_max <= y_min {
+        return (roi.y..roi.bottom()).collect();
+    }
+
+    let usable_h = y_max - y_min;
+    let band_h = ((usable_h as f32) * 0.30).ceil().max(1.0) as u32;
+    let upper_end = (y_min.saturating_add(band_h)).min(y_max);
+    let lower_start = y_max.saturating_sub(band_h).max(y_min);
+
+    let mut rows = Vec::with_capacity((band_h as usize) * 2);
+    for y in y_min..upper_end {
+        rows.push(y);
+    }
+    for y in lower_start..y_max {
+        if y >= upper_end {
+            rows.push(y);
+        }
+    }
+    rows
+}
+
+fn strip_mean_luma(frame: &FrameBuffer, rect: PixelRect) -> Option<f32> {
+    let clamped = rect.clamp_to(frame.width, frame.height);
+    if clamped.is_empty() {
+        return None;
+    }
+    let step_x = (clamped.width / 80).max(1);
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for y in clamped.y..clamped.bottom() {
+        let mut x = clamped.x;
+        while x < clamped.right() {
+            if let Some(px) = bgra_pixel_at(frame, x, y) {
+                sum = sum.saturating_add(u64::from(bgra_to_luma(px)));
+                count = count.saturating_add(1);
+            }
+            x = x.saturating_add(step_x);
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(sum as f32 / count as f32)
+    }
+}
+
 /// Estimates backpack pollen fill percentage (`0.0..=100.0`) from the pollen bar ROI without OCR.
 pub fn detect_pollen_fill(
-    _frame: &FrameBuffer,
-    _profile: &VisionProfile,
-    _mapper: &ViewportMapper<'_>,
-    _anchors: &HudAnchors,
+    frame: &FrameBuffer,
+    profile: &VisionProfile,
+    mapper: &ViewportMapper<'_>,
+    anchors: &HudAnchors,
 ) -> PollenDetectionResult {
-    PollenDetectionResult::default()
+    let roi = mapper
+        .resolve_roi(frame, anchors, RoiId::PollenFillBand)
+        .clamp_to(frame.width, frame.height);
+    if roi.width < 4 || roi.height < 2 {
+        return PollenDetectionResult::default();
+    }
+
+    let pt = &profile.thresholds.pollen;
+    let primary_hue = HueRange {
+        min_deg: pt.hue_min_deg,
+        max_deg: pt.hue_max_deg,
+    };
+    let wrap_hue = HueRange {
+        min_deg: pt.wrap_hue_min_deg,
+        max_deg: 360.0,
+    };
+
+    let sample_rows = collect_interior_sample_rows(roi);
+    let row_count = sample_rows.len();
+    if row_count == 0 {
+        return PollenDetectionResult::default();
+    }
+
+    let width = roi.width as usize;
+    let mut cols = Vec::with_capacity(width);
+    let mut interior_luma_sum = 0u64;
+    let mut interior_samples = 0u64;
+
+    for dx in 0..roi.width {
+        let x = roi.x.saturating_add(dx);
+        let mut filled = 0usize;
+        let mut unfilled = 0usize;
+        let mut text = 0usize;
+        let mut other = 0usize;
+
+        for &y in &sample_rows {
+            if let Some(px) = bgra_pixel_at(frame, x, y) {
+                let hsv = bgra_to_hsv(px);
+                interior_luma_sum = interior_luma_sum.saturating_add(u64::from(bgra_to_luma(px)));
+                interior_samples = interior_samples.saturating_add(1);
+
+                let is_warm_fill =
+                    (hue_in_range(hsv.h, primary_hue) || hue_in_range(hsv.h, wrap_hue))
+                        && hsv.s >= pt.min_saturation
+                        && hsv.v >= pt.min_value;
+                let is_unfilled =
+                    hsv.v <= pt.unfilled_max_value && hsv.s <= pt.unfilled_max_saturation;
+                let is_text = hsv.s <= 0.25 && hsv.v >= 0.65;
+
+                if is_warm_fill {
+                    filled += 1;
+                } else if is_unfilled {
+                    unfilled += 1;
+                } else if is_text {
+                    text += 1;
+                } else {
+                    other += 1;
+                }
+            }
+        }
+
+        // Prefer Filled when >= 1/3 of sampled upper+lower rows match warm pollen fill so
+        // centered white numeric labels never truncate fill readings.
+        let state = if filled.saturating_mul(3) >= row_count {
+            ColState::Filled
+        } else if unfilled > 0 && unfilled >= text && unfilled >= other {
+            ColState::Unfilled
+        } else if text > 0 && text >= other {
+            ColState::TextGap
+        } else {
+            ColState::Other
+        };
+        cols.push(state);
+    }
+
+    // Single linear pass: bridge contiguous TextGap runs bounded by max_text_gap_frac when
+    // flanked by Filled columns on both sides.
+    let max_gap = ((roi.width as f32) * pt.max_text_gap_frac)
+        .ceil()
+        .max(1.0) as usize;
+    let mut i = 0usize;
+    while i < cols.len() {
+        if cols[i] == ColState::TextGap {
+            let start = i;
+            while i < cols.len() && cols[i] == ColState::TextGap {
+                i += 1;
+            }
+            let gap_len = i - start;
+            let has_left_fill = start > 0 && cols[start - 1] == ColState::Filled;
+            let has_right_fill = i < cols.len() && cols[i] == ColState::Filled;
+            if gap_len <= max_gap && has_left_fill && has_right_fill {
+                for slot in &mut cols[start..i] {
+                    *slot = ColState::Filled;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut filled_count = 0usize;
+    let mut unfilled_count = 0usize;
+    let mut text_count = 0usize;
+    for &c in &cols {
+        match c {
+            ColState::Filled => filled_count += 1,
+            ColState::Unfilled => unfilled_count += 1,
+            ColState::TextGap => text_count += 1,
+            ColState::Other => {}
+        }
+    }
+
+    let bar_coverage = (filled_count + unfilled_count + text_count) as f32 / width as f32;
+    let has_anchor = anchors.pollen_bar.is_some();
+
+    let bar_present = if bar_coverage < 0.55 {
+        false
+    } else if has_anchor || filled_count > 0 {
+        true
+    } else {
+        // Without an anchor or warm fill, require genuine border contrast outside the ROI
+        // so uniform dark/black loading screens report bar_present = false (VISN-02 empty edge).
+        let interior_mean = if interior_samples == 0 {
+            0.0
+        } else {
+            interior_luma_sum as f32 / interior_samples as f32
+        };
+        let below_strip = PixelRect {
+            x: roi.x,
+            y: roi.bottom().saturating_add(4),
+            width: roi.width,
+            height: 4,
+        };
+        let ext_contrast = strip_mean_luma(frame, below_strip)
+            .map_or(0.0, |ext| (ext - interior_mean).abs());
+        ext_contrast >= 12.0 && unfilled_count > 0
+    };
+
+    if !bar_present {
+        return PollenDetectionResult::default();
+    }
+
+    // Measure contiguous left-to-right fill extent (tolerating up to 2 px left inset border).
+    let left_limit = cols.len().min(3);
+    let fill_start = cols[..left_limit]
+        .iter()
+        .position(|&c| c == ColState::Filled);
+
+    let filled_span = match fill_start {
+        None => 0usize,
+        Some(start) => {
+            let mut end = start;
+            while end < cols.len() && cols[end] == ColState::Filled {
+                end += 1;
+            }
+            end
+        }
+    };
+
+    let bag_fill_pct = ((filled_span as f32 / width as f32) * 100.0).clamp(0.0, 100.0);
+    let base_confidence = (0.85 + 0.15 * bar_coverage).clamp(0.0, 1.0);
+    let confidence = if has_anchor {
+        base_confidence
+    } else {
+        (base_confidence * profile.anchor_loss_confidence_scale).clamp(0.0, 1.0)
+    };
+
+    PollenDetectionResult {
+        bag_fill_pct,
+        confidence,
+        bar_present: true,
+    }
 }
 
 #[cfg(test)]
@@ -158,7 +392,13 @@ mod tests {
                     let mut frame = make_solid_frame(1920, 1080, 1.0, sky);
                     let bar_rect =
                         mapper.resolve_proportional_roi(1920, 1080, 1.0, RoiId::PollenBar);
-                    draw_pollen_bar_with_text(&mut frame, bar_rect, target_pct, night, full_height_gap);
+                    draw_pollen_bar_with_text(
+                        &mut frame,
+                        bar_rect,
+                        target_pct,
+                        night,
+                        full_height_gap,
+                    );
 
                     let anchors = HudAnchors {
                         pollen_bar: Some(bar_rect),
@@ -213,7 +453,8 @@ mod tests {
             fallback.bag_fill_pct
         );
         assert!(
-            fallback.confidence > 0.0 && fallback.confidence <= profile.anchor_loss_confidence_scale,
+            fallback.confidence > 0.0
+                && fallback.confidence <= profile.anchor_loss_confidence_scale,
             "fallback confidence {} must be in (0.0, {}]",
             fallback.confidence,
             profile.anchor_loss_confidence_scale
