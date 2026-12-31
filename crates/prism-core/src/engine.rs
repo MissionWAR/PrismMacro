@@ -95,6 +95,20 @@ fn vision_error_detail(err: &VisionError) -> String {
         VisionError::InvalidPixelBufferLen { expected, actual } => {
             format!("reason=invalid_pixel_buffer_len expected={expected} actual={actual}")
         }
+        VisionError::InvalidDpiScale { reason } => {
+            format!("reason=invalid_dpi_scale detail={reason}")
+        }
+        VisionError::InvalidProfile(detail) => {
+            format!("reason=invalid_profile detail={detail}")
+        }
+        VisionError::InvalidDictionary(detail) => {
+            format!("reason=invalid_dictionary detail={detail}")
+        }
+        VisionError::ModelIntegrityMismatch => "reason=model_integrity_mismatch".to_owned(),
+        VisionError::ModelLoadFailed(detail) => {
+            format!("reason=model_load_failed detail={detail}")
+        }
+        VisionError::OcrFailed(detail) => format!("reason=ocr_failed detail={detail}"),
     }
 }
 
@@ -522,6 +536,122 @@ where
                 }
             }
             SignalState::Running => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prism_ports::FrameBuffer;
+    use prism_protocol::{GameplayPhase, IpcError, IpcErrorCode};
+    use prism_vision::{
+        DisconnectReason, HivePromptKind, HudAnchors, PixelRect, SignalConfidences,
+        StubVisionPipeline, VisionError, VisionPipeline,
+    };
+
+    use super::*;
+
+    #[test]
+    fn tracer_frame_buffer_to_expanded_game_facts_to_select_gameplay_phase() {
+        let mut pipeline = StubVisionPipeline::new();
+        let frame = FrameBuffer {
+            width: 16,
+            height: 8,
+            dpi_scale: 1.25,
+            captured_at_ms: 98_765,
+            bgra_pixels: vec![0u8; 16 * 8 * 4],
+        };
+
+        let mut facts = pipeline.analyze(&frame).unwrap();
+        assert_eq!(facts.frame_timestamp_ms, 98_765);
+        assert_eq!(facts.disconnect_reason, None);
+        assert_eq!(facts.hive_prompt, HivePromptKind::None);
+        assert!(!facts.hive_balloon_present);
+        assert!(!facts.hud_anchors_detected);
+        assert_eq!(facts.hud_anchors, HudAnchors::default());
+        assert!(!facts.chat_open);
+        assert!(!facts.leaderboard_open);
+        assert_eq!(facts.confidences, SignalConfidences::default());
+        assert_eq!(select_gameplay_phase(&facts, false), GameplayPhase::Gathering);
+
+        facts.hud_anchors_detected = true;
+        facts.hud_anchors.topbar = Some(PixelRect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 2,
+        });
+        facts.hive_prompt = HivePromptKind::MakeHoney;
+        facts.hive_balloon_present = true;
+        facts.chat_open = true;
+        facts.leaderboard_open = true;
+        facts.is_disconnected = true;
+        facts.disconnect_reason = Some(DisconnectReason::Error277);
+        assert_eq!(
+            select_gameplay_phase(&facts, true),
+            GameplayPhase::Reconnecting
+        );
+    }
+
+    #[test]
+    fn tracer_vision_error_variants_map_to_sanitized_ipc_details_without_paths() {
+        let cases = [
+            (
+                VisionError::InvalidFrameDimensions {
+                    width: 0,
+                    height: 10,
+                },
+                "reason=invalid_frame_dimensions width=0 height=10",
+            ),
+            (
+                VisionError::InvalidPixelBufferLen {
+                    expected: 64,
+                    actual: 12,
+                },
+                "reason=invalid_pixel_buffer_len expected=64 actual=12",
+            ),
+            (
+                VisionError::InvalidDpiScale {
+                    reason: "non_positive",
+                },
+                "reason=invalid_dpi_scale detail=non_positive",
+            ),
+            (
+                VisionError::InvalidProfile("symlink_rejected"),
+                "reason=invalid_profile detail=symlink_rejected",
+            ),
+            (
+                VisionError::InvalidDictionary("toml_parse"),
+                "reason=invalid_dictionary detail=toml_parse",
+            ),
+            (
+                VisionError::ModelIntegrityMismatch,
+                "reason=model_integrity_mismatch",
+            ),
+            (
+                VisionError::ModelLoadFailed("file_too_large"),
+                "reason=model_load_failed detail=file_too_large",
+            ),
+            (
+                VisionError::OcrFailed("engine_error"),
+                "reason=ocr_failed detail=engine_error",
+            ),
+        ];
+
+        for (err, expected_detail) in cases {
+            let ipc = IpcError::from(EngineError::Vision(err));
+            assert_eq!(ipc.code, IpcErrorCode::InternalError);
+            let details = ipc.details.as_deref().unwrap_or_default();
+            assert_eq!(details, expected_detail);
+            assert!(
+                !details.contains('/') && !details.contains('\\'),
+                "IPC details must never contain path separators: {details}"
+            );
+            assert!(
+                !ipc.message.contains('/') && !ipc.message.contains('\\'),
+                "IPC message must never contain path separators: {}",
+                ipc.message
+            );
         }
     }
 }

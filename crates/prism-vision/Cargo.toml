@@ -8,6 +8,20 @@ rust-version.workspace = true
 [dependencies]
 prism-ports = { workspace = true }
 thiserror = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+tempfile = { workspace = true }
+image = { workspace = true }
+imageproc = { workspace = true }
+ocrs = { workspace = true }
+rten = { workspace = true }
+strsim = { workspace = true }
+
+[dev-dependencies]
+ab_glyph = { workspace = true }
 
 [lints]
 workspace = true

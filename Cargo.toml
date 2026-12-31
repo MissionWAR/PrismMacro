@@ -6,7 +6,7 @@ members = ["crates/*", "src-tauri"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.88"
+rust-version = "1.94"
 
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
@@ -39,6 +39,14 @@ sha2 = "0.11.3"
 cargo_metadata = "0.23.1"
 insta = { version = "1.49.0", features = ["json"] }
 
+# Pure-Rust vision, image processing, offline neural OCR & fuzzy dictionary matching (Phase 2)
+image = { version = "0.25.10", default-features = false, features = ["png", "rayon"] }
+imageproc = { version = "0.27.0", default-features = false, features = ["rayon", "text"] }
+ocrs = { version = "0.14.0", default-features = false, features = ["rten"] }
+rten = { version = "0.28.0", default-features = false, features = ["rten_format"] }
+strsim = "0.11.1"
+ab_glyph = "0.2.33"
+
 # Approved Windows platform bindings (restricted to prism-platform-win32 via deny.toml)
 windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
@@ -50,3 +58,23 @@ prism-protocol = { path = "crates/prism-protocol" }
 prism-core = { path = "crates/prism-core" }
 prism-platform-win32 = { path = "crates/prism-platform-win32" }
 prism-sim-harness = { path = "crates/prism-sim-harness" }
+
+# Keep debug `cargo test` OCR and image processing fast without changing release settings
+[profile.dev.package.ocrs]
+opt-level = 2
+[profile.dev.package.rten]
+opt-level = 2
+[profile.dev.package.rten-gemm]
+opt-level = 2
+[profile.dev.package.rten-tensor]
+opt-level = 2
+[profile.dev.package.rten-imageproc]
+opt-level = 2
+[profile.dev.package.rten-vecmath]
+opt-level = 2
+[profile.dev.package.rten-simd]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.imageproc]
+opt-level = 2
