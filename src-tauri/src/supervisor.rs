@@ -15,9 +15,9 @@ use prism_protocol::{
     AppConfig, DEFAULT_PROFILE_NAME, EngineSnapshot, IpcError, IpcErrorCode, LifecycleState,
     LogEvent, LogLevel, MacroCommand, RunMode, SNAPSHOT_MIN_INTERVAL_MS,
 };
+use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention};
 #[cfg(test)]
 use prism_sim_harness::{FaultKind, RecorderHandle, VirtualClock};
-use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention};
 use prism_vision::StubVisionPipeline;
 
 /// Default wall-clock pacing interval for the dry-run worker loop (`100ms` = `10 Hz`).
