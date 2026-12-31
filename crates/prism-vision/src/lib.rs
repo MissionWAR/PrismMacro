@@ -5,6 +5,7 @@ pub mod debounce;
 pub mod detectors;
 pub mod ocr;
 pub mod profile;
+pub mod quest_log;
 pub mod viewport;
 
 pub use color::Hsv;
