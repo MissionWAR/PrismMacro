@@ -10,7 +10,7 @@
 //! 3. Cross-layer alignment between Layer 1 (`safety_boundaries.rs`), Layer 2 (`Cargo.toml` +
 //!    `clippy.toml`), and Layer 3 (`deny.toml`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -115,6 +115,20 @@ const TAURI_HOST_FORBIDDEN_TOKENS: &[&str] = &["windows::", "windows_sys::", "wi
 
 const SELF_TEST_REL_PATH: &str = "crates/prism-sim-harness/tests/safety_boundaries.rs";
 
+const DENY_WRAPPER_CRATES: &[&str] = &["windows", "xcap", "windows-capture"];
+
+const DENY_REQUIRED_BANNED_CRATES: &[&str] = &[
+    "rdev",
+    "enigo",
+    "interception",
+    "read-process-memory",
+    "dll-syringe",
+    "ort",
+    "opencv",
+    "candle-core",
+    "tch",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BoundaryViolation {
     scope: &'static str,
@@ -141,8 +155,44 @@ struct WorkspaceDepGraph {
 }
 
 impl WorkspaceDepGraph {
-    fn from_cargo_metadata(_metadata: &cargo_metadata::Metadata) -> Self {
-        Self::default()
+    fn from_cargo_metadata(metadata: &cargo_metadata::Metadata) -> Self {
+        let mut graph = Self::default();
+        let id_to_name: BTreeMap<&cargo_metadata::PackageId, String> = metadata
+            .packages
+            .iter()
+            .map(|pkg| (&pkg.id, pkg.name.to_string()))
+            .collect();
+
+        for pkg in metadata.workspace_packages() {
+            let member_name = pkg.name.to_string();
+            graph.workspace_members.insert(member_name.clone());
+            let direct = graph.direct_deps.entry(member_name.clone()).or_default();
+            for dep in &pkg.dependencies {
+                direct.insert(dep.name.clone());
+            }
+            graph.resolved_edges.entry(member_name).or_default();
+        }
+
+        if let Some(resolve) = &metadata.resolve {
+            for node in &resolve.nodes {
+                let Some(from_name) = id_to_name.get(&node.id) else {
+                    continue;
+                };
+                let edges = graph.resolved_edges.entry(from_name.clone()).or_default();
+                for dep in &node.deps {
+                    if let Some(to_name) = id_to_name.get(&dep.pkg) {
+                        edges.insert(to_name.clone());
+                    }
+                }
+                for dep_id in &node.dependencies {
+                    if let Some(to_name) = id_to_name.get(dep_id) {
+                        edges.insert(to_name.clone());
+                    }
+                }
+            }
+        }
+
+        graph
     }
 
     fn with_member(&mut self, member: &str) -> &mut Self {
@@ -169,45 +219,406 @@ impl WorkspaceDepGraph {
             .insert(to.to_string());
         self
     }
+
+    fn transitive_deps(&self, root: &str) -> BTreeSet<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+
+        if let Some(direct) = self.direct_deps.get(root) {
+            for dep in direct {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+        if let Some(edges) = self.resolved_edges.get(root) {
+            for dep in edges {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+
+        while let Some(current) = queue.pop_front() {
+            if let Some(next_edges) = self.resolved_edges.get(&current) {
+                for dep in next_edges {
+                    if visited.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
+                }
+            }
+        }
+
+        visited
+    }
 }
 
-fn evaluate_dependency_boundaries(_graph: &WorkspaceDepGraph) -> Vec<BoundaryViolation> {
-    let _ = (
-        WIN32_ISOLATED_CRATE,
-        DIRECT_WIN32_BANNED,
-        PURE_DIRECT_UI_BANNED,
-        PURE_TRANSITIVE_BANNED,
-        REPO_WIDE_BANNED_CRATES,
-    );
-    Vec::new()
+fn evaluate_dependency_boundaries(graph: &WorkspaceDepGraph) -> Vec<BoundaryViolation> {
+    let mut violations = Vec::new();
+
+    for member in &graph.workspace_members {
+        let is_pure = PURE_CRATES.contains(&member.as_str());
+        let is_tauri_host = member == "prism-app";
+
+        // Scope 1: direct Win32 bans (pure crates + prism-app) and direct UI bans (pure crates)
+        if let Some(direct) = graph.direct_deps.get(member) {
+            if is_pure || is_tauri_host {
+                for dep in direct {
+                    if DIRECT_WIN32_BANNED.contains(&dep.as_str()) {
+                        violations.push(BoundaryViolation {
+                            scope: "direct-win32-isolation",
+                            crate_name: member.clone(),
+                            offender: dep.clone(),
+                            detail: format!(
+                                "only `{WIN32_ISOLATED_CRATE}` may directly depend on approved Win32 crates (D-08)"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if is_pure {
+                for dep in direct {
+                    if PURE_DIRECT_UI_BANNED.contains(&dep.as_str()) {
+                        violations.push(BoundaryViolation {
+                            scope: "pure-direct-ui-isolation",
+                            crate_name: member.clone(),
+                            offender: dep.clone(),
+                            detail: "pure OS-independent crates must not directly depend on Tauri UI, capture, hotkey, or Win32 adapter crates (D-08)".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let reachable = graph.transitive_deps(member);
+
+        // Scope 2: transitive UI/capture/hotkey/Win32-adapter bans on pure crates
+        // Deliberately permits transitive `windows-sys`/`windows-targets` from tempfile/rand/tracing on Windows.
+        if is_pure {
+            for dep in &reachable {
+                if PURE_TRANSITIVE_BANNED.contains(&dep.as_str()) {
+                    violations.push(BoundaryViolation {
+                        scope: "pure-transitive-ui-capture-isolation",
+                        crate_name: member.clone(),
+                        offender: dep.clone(),
+                        detail: "pure OS-independent crates must not transitively depend on Tauri UI, capture, hotkey, or Win32 adapter crates (D-08)".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Scope 3: repository-wide transitive ban on hook, memory, injection, driver, and v1 ML/CV crates
+        for dep in &reachable {
+            if REPO_WIDE_BANNED_CRATES.contains(&dep.as_str()) {
+                violations.push(BoundaryViolation {
+                    scope: "repo-wide-banned-crate",
+                    crate_name: member.clone(),
+                    offender: dep.clone(),
+                    detail: "hook, memory-reading, DLL-injection, kernel-driver, and v1 ML/AI/OpenCV crates are forbidden workspace-wide (FOUND-01, D-08)".to_string(),
+                });
+            }
+        }
+    }
+
+    violations
 }
 
-fn collect_workspace_rust_files(_workspace_root: &Path) -> Vec<PathBuf> {
-    let _ = SELF_TEST_REL_PATH;
-    Vec::new()
+fn collect_workspace_rust_files(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for root_dir in ["crates", "src-tauri"] {
+        let dir = workspace_root.join(root_dir);
+        if dir.is_dir() {
+            walk_rust_files(workspace_root, &dir, &mut files);
+        }
+    }
+    files.sort();
+    files
 }
 
-fn scan_source_text(_rel_path: &str, _content: &str) -> Vec<BoundaryViolation> {
-    let _ = (
-        PURE_CRATES,
-        REPO_WIDE_FORBIDDEN_TOKENS,
-        PURE_CRATE_FORBIDDEN_TOKENS,
-        TAURI_HOST_FORBIDDEN_TOKENS,
-    );
-    Vec::new()
+fn walk_rust_files(workspace_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && matches!(name, "target" | "node_modules")
+            {
+                continue;
+            }
+            walk_rust_files(workspace_root, &path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            let rel = normalize_rel_path(workspace_root, &path);
+            if rel != SELF_TEST_REL_PATH {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn contains_crate_namespace(line: &str, token: &str) -> bool {
+    let mut search_from = 0;
+    while let Some(rel_idx) = line[search_from..].find(token) {
+        let idx = search_from + rel_idx;
+        let prefix = &line[..idx];
+        let prev_char = prefix.chars().next_back();
+        let is_ident_boundary =
+            !matches!(prev_char, Some(ch) if ch.is_ascii_alphanumeric() || ch == '_');
+        let is_std_os_windows = token == "windows::" && prefix.ends_with("std::os::");
+        if is_ident_boundary && !is_std_os_windows {
+            return true;
+        }
+        search_from = idx + token.len();
+    }
+    false
+}
+
+fn scan_source_text(rel_path: &str, content: &str) -> Vec<BoundaryViolation> {
+    let normalized = rel_path.replace('\\', "/");
+    let is_pure = PURE_CRATES
+        .iter()
+        .any(|crate_name| normalized.starts_with(&format!("crates/{crate_name}/")));
+    let is_tauri_host = normalized.starts_with("src-tauri/");
+
+    let mut violations = Vec::new();
+
+    for (index, line) in content.lines().enumerate() {
+        let line_no = index + 1;
+
+        for token in REPO_WIDE_FORBIDDEN_TOKENS {
+            if line.contains(token) {
+                violations.push(BoundaryViolation {
+                    scope: "repo-wide-source-token",
+                    crate_name: format!("{normalized}:{line_no}"),
+                    offender: (*token).to_string(),
+                    detail: "forbidden hook, memory-reading, DLL-injection, or kernel-driver API token (FOUND-01)".to_string(),
+                });
+            }
+        }
+
+        if is_pure {
+            for token in PURE_CRATE_FORBIDDEN_TOKENS {
+                if contains_crate_namespace(line, token) {
+                    violations.push(BoundaryViolation {
+                        scope: "pure-crate-source-token",
+                        crate_name: format!("{normalized}:{line_no}"),
+                        offender: (*token).to_string(),
+                        detail: "pure OS-independent crate must not reference Win32 or Tauri namespaces (D-08)".to_string(),
+                    });
+                }
+            }
+        }
+
+        if is_tauri_host {
+            for token in TAURI_HOST_FORBIDDEN_TOKENS {
+                if contains_crate_namespace(line, token) {
+                    violations.push(BoundaryViolation {
+                        scope: "tauri-host-source-token",
+                        crate_name: format!("{normalized}:{line_no}"),
+                        offender: (*token).to_string(),
+                        detail: "src-tauri must delegate Win32 APIs through prism-platform-win32 rather than importing Win32 namespaces directly (D-08)".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn compact_ws(input: &str) -> String {
+    input.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn parse_sections(toml_text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current = String::new();
+
+    for raw_line in toml_text.lines() {
+        let active = strip_toml_comment(raw_line).trim();
+        if active.is_empty() {
+            continue;
+        }
+        if active.starts_with('[') && active.ends_with(']') {
+            current = active.to_string();
+            sections.entry(current.clone()).or_default();
+        } else {
+            sections
+                .entry(current.clone())
+                .or_default()
+                .push(active.to_string());
+        }
+    }
+
+    sections
+}
+
+fn has_exact_kv(lines: &[String], key: &str, value: &str) -> bool {
+    let expected = format!("{}={}", compact_ws(key), compact_ws(value));
+    lines.iter().any(|line| compact_ws(line) == expected)
 }
 
 fn evaluate_guardrail_configs(
-    _cargo_toml: &str,
-    _clippy_toml: &str,
-    _deny_toml: &str,
+    cargo_toml: &str,
+    clippy_toml: &str,
+    deny_toml: &str,
 ) -> Vec<BoundaryViolation> {
-    Vec::new()
+    let mut violations = Vec::new();
+
+    // Layer 2a: Root Cargo.toml workspace clippy lints
+    let cargo_sections = parse_sections(cargo_toml);
+    let clippy_lints = cargo_sections
+        .get("[workspace.lints.clippy]")
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if !has_exact_kv(clippy_lints, "unwrap_used", "\"deny\"") {
+        violations.push(BoundaryViolation {
+            scope: "layer2-cargo-lints",
+            crate_name: "Cargo.toml".to_string(),
+            offender: "unwrap_used = \"deny\"".to_string(),
+            detail: "missing active unwrap_used = \"deny\" under [workspace.lints.clippy] (D-06)"
+                .to_string(),
+        });
+    }
+    if !has_exact_kv(clippy_lints, "disallowed_methods", "\"deny\"") {
+        violations.push(BoundaryViolation {
+            scope: "layer2-cargo-lints",
+            crate_name: "Cargo.toml".to_string(),
+            offender: "disallowed_methods = \"deny\"".to_string(),
+            detail:
+                "missing active disallowed_methods = \"deny\" under [workspace.lints.clippy] (D-06)"
+                    .to_string(),
+        });
+    }
+
+    // Layer 2b: Root clippy.toml disallows std::thread::sleep
+    let clippy_active_lines: Vec<String> = clippy_toml
+        .lines()
+        .map(|l| strip_toml_comment(l).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let has_disallowed_sleep = clippy_active_lines
+        .iter()
+        .any(|line| compact_ws(line).contains("path=\"std::thread::sleep\""));
+    if !has_disallowed_sleep {
+        violations.push(BoundaryViolation {
+            scope: "layer2-clippy-config",
+            crate_name: "clippy.toml".to_string(),
+            offender: "std::thread::sleep".to_string(),
+            detail: "clippy.toml must actively disallow std::thread::sleep (D-06)".to_string(),
+        });
+    }
+
+    // Layer 3: Root deny.toml supply-chain & crate-isolation policy
+    let deny_sections = parse_sections(deny_toml);
+    let bans_lines = deny_sections
+        .get("[bans]")
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let sources_lines = deny_sections
+        .get("[sources]")
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if !has_exact_kv(bans_lines, "wildcards", "\"deny\"") {
+        violations.push(BoundaryViolation {
+            scope: "layer3-deny-config",
+            crate_name: "deny.toml".to_string(),
+            offender: "wildcards = \"deny\"".to_string(),
+            detail: "deny.toml [bans] must enforce wildcards = \"deny\" (D-06)".to_string(),
+        });
+    }
+    if !has_exact_kv(sources_lines, "unknown-registry", "\"deny\"") {
+        violations.push(BoundaryViolation {
+            scope: "layer3-deny-config",
+            crate_name: "deny.toml".to_string(),
+            offender: "unknown-registry = \"deny\"".to_string(),
+            detail: "deny.toml [sources] must enforce unknown-registry = \"deny\" (D-06)"
+                .to_string(),
+        });
+    }
+    if !has_exact_kv(sources_lines, "unknown-git", "\"deny\"") {
+        violations.push(BoundaryViolation {
+            scope: "layer3-deny-config",
+            crate_name: "deny.toml".to_string(),
+            offender: "unknown-git = \"deny\"".to_string(),
+            detail: "deny.toml [sources] must enforce unknown-git = \"deny\" (D-06)".to_string(),
+        });
+    }
+
+    let expected_wrapper_fragment = format!("wrappers=[\"{WIN32_ISOLATED_CRATE}\"]");
+    for wrapped_crate in DENY_WRAPPER_CRATES {
+        let crate_fragment = format!("crate=\"{wrapped_crate}\"");
+        let matched = bans_lines.iter().any(|line| {
+            let compact = compact_ws(line);
+            compact.contains(&crate_fragment) && compact.contains(&expected_wrapper_fragment)
+        });
+        if !matched {
+            violations.push(BoundaryViolation {
+                scope: "layer3-deny-wrappers",
+                crate_name: "deny.toml".to_string(),
+                offender: format!(
+                    "{{ crate = \"{wrapped_crate}\", wrappers = [\"{WIN32_ISOLATED_CRATE}\"] }}"
+                ),
+                detail: format!(
+                    "deny.toml must restrict `{wrapped_crate}` strictly to wrappers = [\"{WIN32_ISOLATED_CRATE}\"] (D-08)"
+                ),
+            });
+        }
+    }
+
+    for banned_crate in DENY_REQUIRED_BANNED_CRATES {
+        let crate_fragment = format!("crate=\"{banned_crate}\"");
+        let matched = bans_lines
+            .iter()
+            .any(|line| compact_ws(line).contains(&crate_fragment));
+        if !matched {
+            violations.push(BoundaryViolation {
+                scope: "layer3-deny-bans",
+                crate_name: "deny.toml".to_string(),
+                offender: (*banned_crate).to_string(),
+                detail: format!(
+                    "deny.toml [bans] must deny prohibited crate `{banned_crate}` to stay aligned with Layer 1 (D-06, D-08)"
+                ),
+            });
+        }
+    }
+
+    violations
 }
 
 fn normalize_rel_path(workspace_root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(workspace_root).unwrap_or(path);
     rel.to_string_lossy().replace('\\', "/")
+}
+
+fn workspace_root_from_manifest() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crates/prism-sim-harness must live two levels beneath workspace root")
+        .to_path_buf()
 }
 
 fn baseline_clean_graph() -> WorkspaceDepGraph {
@@ -308,7 +719,13 @@ fn negative_rejects_pure_crate_direct_win32_and_tauri_deps() {
 
 #[test]
 fn negative_rejects_pure_crate_transitive_ui_and_capture_deps() {
-    for banned in ["wry", "tauri", "xcap", "global-hotkey", "prism-platform-win32"] {
+    for banned in [
+        "wry",
+        "tauri",
+        "xcap",
+        "global-hotkey",
+        "prism-platform-win32",
+    ] {
         let mut graph = baseline_clean_graph();
         graph.add_direct_dep("prism-vision", "helper-adapter");
         graph.add_edge("helper-adapter", banned);
@@ -372,7 +789,8 @@ fn negative_rejects_forbidden_source_tokens_and_weakened_guardrail_configs() {
         }
     }
 
-    // (b) Pure crates reject windows::, windows_sys::, winapi::, tauri::
+    // (b) Pure crates reject windows::, ::windows::, windows_sys::, winapi::, tauri:: while
+    // permitting Rust stdlib `std::os::windows::` (used in symlink unit tests).
     for token in PURE_CRATE_FORBIDDEN_TOKENS {
         let snippet = format!("use {token}Foo;\n");
         let violations = scan_source_text("crates/prism-core/src/lib.rs", &snippet);
@@ -381,6 +799,23 @@ fn negative_rejects_forbidden_source_tokens_and_weakened_guardrail_configs() {
             "expected pure crate token `{token}` rejected, got: {violations:#?}"
         );
     }
+    assert!(
+        scan_source_text(
+            "crates/prism-core/src/lib.rs",
+            "use ::windows::Win32::Foundation::HWND;\n"
+        )
+        .iter()
+        .any(|v| v.offender == "windows::"),
+        "absolute crate-root ::windows:: must still be rejected in pure crates"
+    );
+    assert!(
+        scan_source_text(
+            "crates/prism-core/tests/config_store.rs",
+            "let _ = std::os::windows::fs::symlink_file(a, b);\n"
+        )
+        .is_empty(),
+        "Rust stdlib std::os::windows:: must not false-positive as external windows crate"
+    );
 
     // (c) src-tauri rejects Win32 tokens while permitting tauri::, and prism-platform-win32 permits windows::
     for token in TAURI_HOST_FORBIDDEN_TOKENS {
@@ -468,12 +903,8 @@ fn workspace_dependency_graph_satisfies_external_safety_boundaries() {
 
 #[test]
 fn workspace_rust_sources_contain_zero_forbidden_apis_or_boundary_leaks() {
-    let metadata = MetadataCommand::new()
-        .no_deps()
-        .exec()
-        .expect("cargo metadata --no-deps must succeed");
-    let workspace_root = metadata.workspace_root.as_std_path();
-    let files = collect_workspace_rust_files(workspace_root);
+    let workspace_root = workspace_root_from_manifest();
+    let files = collect_workspace_rust_files(&workspace_root);
 
     assert!(
         files.len() >= 15,
@@ -483,7 +914,7 @@ fn workspace_rust_sources_contain_zero_forbidden_apis_or_boundary_leaks() {
 
     let rel_paths: BTreeSet<String> = files
         .iter()
-        .map(|p| normalize_rel_path(workspace_root, p))
+        .map(|p| normalize_rel_path(&workspace_root, p))
         .collect();
     assert!(
         !rel_paths.contains(SELF_TEST_REL_PATH),
@@ -500,7 +931,7 @@ fn workspace_rust_sources_contain_zero_forbidden_apis_or_boundary_leaks() {
 
     let mut violations = Vec::new();
     for file in &files {
-        let rel = normalize_rel_path(workspace_root, file);
+        let rel = normalize_rel_path(&workspace_root, file);
         let content = fs::read_to_string(file)
             .unwrap_or_else(|err| panic!("failed to read `{rel}` for safety scan: {err}"));
         violations.extend(scan_source_text(&rel, &content));
@@ -519,18 +950,14 @@ fn workspace_rust_sources_contain_zero_forbidden_apis_or_boundary_leaks() {
 
 #[test]
 fn workspace_guardrail_configs_align_with_layer_1() {
-    let metadata = MetadataCommand::new()
-        .no_deps()
-        .exec()
-        .expect("cargo metadata --no-deps must succeed");
-    let root = metadata.workspace_root.as_std_path();
+    let root = workspace_root_from_manifest();
 
-    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
-        .expect("root Cargo.toml must be readable");
-    let clippy_toml = fs::read_to_string(root.join("clippy.toml"))
-        .expect("root clippy.toml must be readable");
-    let deny_toml = fs::read_to_string(root.join("deny.toml"))
-        .expect("root deny.toml must be readable");
+    let cargo_toml =
+        fs::read_to_string(root.join("Cargo.toml")).expect("root Cargo.toml must be readable");
+    let clippy_toml =
+        fs::read_to_string(root.join("clippy.toml")).expect("root clippy.toml must be readable");
+    let deny_toml =
+        fs::read_to_string(root.join("deny.toml")).expect("root deny.toml must be readable");
 
     let violations = evaluate_guardrail_configs(&cargo_toml, &clippy_toml, &deny_toml);
     assert!(
