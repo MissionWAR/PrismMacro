@@ -23,8 +23,8 @@ fn workspace_root() -> PathBuf {
 
 fn load_roboto_bold() -> FontVec {
     let path = workspace_root().join("tests/fixtures/fonts/Roboto-Bold.ttf");
-    let bytes = fs::read(&path).unwrap();
-    FontVec::try_from_vec(bytes).unwrap()
+    let bytes = fs::read(&path).expect("committed Roboto-Bold.ttf fixture font must be readable");
+    FontVec::try_from_vec(bytes).expect("committed Roboto-Bold.ttf must be valid TrueType font")
 }
 
 fn render_dark_card(width: u32, height: u32, bg: Rgb<u8>, lines: &[(&str, Rgb<u8>, i32, f32)]) -> RgbImage {

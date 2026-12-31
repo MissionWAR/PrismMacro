@@ -226,6 +226,119 @@ impl OcrsRecognizer {
     }
 }
 
+/// Probability threshold applied to `ocrs::OcrEngine::detect_text_pixels` when segmenting
+/// clean single-column game-UI line bands.
+///
+/// The bundled `text-detection.rten` model outputs `~0.19..0.205` on uniform solid regions
+/// (barely above `ocrs`'s internal `0.20` default threshold), whereas true text strokes peak
+/// at `0.55..0.999`. Segmenting line bands at `0.45` eliminates blank-background false-positive
+/// blobs cleanly before per-line recognition.
+const LINE_MASK_THRESHOLD: f32 = 0.45;
+
+/// Extracts tight horizontal `[x0, y0, x1, y1]` text line bands from a row-major `detect_text_pixels`
+/// probability map of dimensions `(width, height)`.
+fn segment_line_bands(mask: &[f32], width: u32, height: u32, scale: u32) -> Vec<[u32; 4]> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || mask.len() != w.saturating_mul(h) {
+        return Vec::new();
+    }
+
+    let min_row_pixels = (scale.max(1) as usize).saturating_mul(3);
+    let mut row_bounds: Vec<Option<(u32, u32)>> = Vec::with_capacity(h);
+    for y in 0..h {
+        let row = &mask[y * w..(y + 1) * w];
+        let mut count = 0usize;
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        for (x, &prob) in row.iter().enumerate() {
+            if prob >= LINE_MASK_THRESHOLD {
+                count += 1;
+                let xu = x as u32;
+                min_x = min_x.min(xu);
+                max_x = max_x.max(xu);
+            }
+        }
+        if count >= min_row_pixels {
+            row_bounds.push(Some((min_x, max_x)));
+        } else {
+            row_bounds.push(None);
+        }
+    }
+
+    // Group active rows into contiguous line bands, bridging tiny 1..=scale*2 vertical gaps
+    // (e.g., dot over 'i' or slight kerning dips).
+    let max_gap = (scale.max(1) as usize).saturating_mul(2);
+    let min_band_height = (scale.max(1) as usize).saturating_mul(4);
+    let mut bands = Vec::new();
+    let mut y = 0usize;
+    while y < h {
+        if row_bounds[y].is_none() {
+            y += 1;
+            continue;
+        }
+        let start_y = y;
+        let mut end_y = y;
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let mut gap = 0usize;
+        while y < h {
+            if let Some((rx0, rx1)) = row_bounds[y] {
+                min_x = min_x.min(rx0);
+                max_x = max_x.max(rx1);
+                end_y = y;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > max_gap {
+                    break;
+                }
+            }
+            y += 1;
+        }
+        if end_y.saturating_sub(start_y) + 1 >= min_band_height && max_x > min_x {
+            bands.push([min_x, start_y as u32, max_x + 1, (end_y + 1) as u32]);
+        }
+    }
+
+    bands
+}
+
+fn crop_subimage_with_white_border(
+    img: &RgbImage,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    pad: u32,
+) -> RgbImage {
+    let crop_x0 = x0.saturating_sub(pad);
+    let crop_y0 = y0.saturating_sub(pad);
+    let crop_x1 = x1.saturating_add(pad).min(img.width());
+    let crop_y1 = y1.saturating_add(pad).min(img.height());
+    let cw = crop_x1.saturating_sub(crop_x0).min(MAX_PREPROCESSED_AXIS_PX);
+    let ch = crop_y1.saturating_sub(crop_y0).min(MAX_PREPROCESSED_AXIS_PX);
+    let safe_pad = pad
+        .min(MAX_PREPROCESSED_AXIS_PX.saturating_sub(cw) / 2)
+        .min(MAX_PREPROCESSED_AXIS_PX.saturating_sub(ch) / 2);
+
+    let mut out = RgbImage::from_pixel(
+        cw.saturating_add(safe_pad.saturating_mul(2)),
+        ch.saturating_add(safe_pad.saturating_mul(2)),
+        Rgb([255, 255, 255]),
+    );
+    for dy in 0..ch {
+        for dx in 0..cw {
+            out.put_pixel(
+                dx + safe_pad,
+                dy + safe_pad,
+                *img.get_pixel(crop_x0 + dx, crop_y0 + dy),
+            );
+        }
+    }
+    out
+}
+
 impl TextRecognizer for OcrsRecognizer {
     fn recognize_lines(&self, image: &RgbImage) -> Result<Vec<RecognizedLine>, VisionError> {
         if image.width() == 0 || image.height() == 0 {
@@ -238,44 +351,83 @@ impl TextRecognizer for OcrsRecognizer {
         }
 
         let engine = self.engine.get_or_load()?;
-        let src = ImageSource::from_bytes(prep.image.as_raw(), prep.image.dimensions())
+        let full_src = ImageSource::from_bytes(prep.image.as_raw(), prep.image.dimensions())
             .map_err(|_| VisionError::OcrFailed("image_source"))?;
-        let input = engine
-            .prepare_input(src)
+        let full_input = engine
+            .prepare_input(full_src)
             .map_err(|_| VisionError::OcrFailed("prepare"))?;
-        let words = engine
-            .detect_words(&input)
+        let mask = engine
+            .detect_text_pixels(&full_input)
             .map_err(|_| VisionError::OcrFailed("detect"))?;
-        let line_rects = engine.find_text_lines(&input, &words);
-        let recognized = engine
-            .recognize_text(&input, &line_rects)
-            .map_err(|_| VisionError::OcrFailed("recognize"))?;
+        let (pw, ph) = prep.image.dimensions();
+        let bands = segment_line_bands(&mask.into_data(), pw, ph, prep.scale_factor);
 
-        let mut lines = Vec::with_capacity(recognized.len());
-        for line in recognized.into_iter().flatten() {
-            let text = line.to_string();
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
+        let mut lines = Vec::with_capacity(bands.len());
+        let pad = prep.scale_factor.max(1).saturating_mul(4);
+
+        for [bx0, by0, bx1, by1] in bands {
+            let band_img =
+                crop_subimage_with_white_border(&prep.image, bx0, by0, bx1, by1, pad);
+            let band_src = ImageSource::from_bytes(band_img.as_raw(), band_img.dimensions())
+                .map_err(|_| VisionError::OcrFailed("image_source"))?;
+            let band_input = engine
+                .prepare_input(band_src)
+                .map_err(|_| VisionError::OcrFailed("prepare"))?;
+            let words = engine
+                .detect_words(&band_input)
+                .map_err(|_| VisionError::OcrFailed("detect"))?;
+            if words.is_empty() {
                 continue;
             }
-            let r = line.bounding_rect();
-            let rect = map_rect_to_input([r.left(), r.top(), r.right(), r.bottom()], &prep);
+            let line_rects = engine.find_text_lines(&band_input, &words);
+            let recognized = engine
+                .recognize_text(&band_input, &line_rects)
+                .map_err(|_| VisionError::OcrFailed("recognize"))?;
+
+            // Collect recognized pieces in this single horizontal band sorted left-to-right.
+            let mut band_pieces: Vec<(i32, String, f32)> = Vec::new();
+            for line in recognized.into_iter().flatten() {
+                let text = line.to_string();
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let r = line.bounding_rect();
+                let total_chars = line.chars().len().max(1) as f32;
+                let printable_chars = line
+                    .chars()
+                    .iter()
+                    .filter(|c| !c.char.is_control())
+                    .count() as f32;
+                let confidence = (printable_chars / total_chars).clamp(0.0, 1.0);
+                band_pieces.push((r.left(), trimmed.to_owned(), confidence));
+            }
+            if band_pieces.is_empty() {
+                continue;
+            }
+            band_pieces.sort_by_key(|(left, _, _)| *left);
+
+            let joined_text = band_pieces
+                .iter()
+                .map(|(_, t, _)| t.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mean_conf = (band_pieces.iter().map(|(_, _, c)| *c).sum::<f32>()
+                / (band_pieces.len() as f32))
+                .clamp(0.0, 1.0);
+
+            let rect = map_rect_to_input(
+                [bx0 as i32, by0 as i32, bx1 as i32, by1 as i32],
+                &prep,
+            );
             if rect.is_empty() {
                 continue;
             }
 
-            let total_chars = line.chars().len().max(1) as f32;
-            let printable_chars = line
-                .chars()
-                .iter()
-                .filter(|c| !c.char.is_control())
-                .count() as f32;
-            let confidence = (printable_chars / total_chars).clamp(0.0, 1.0);
-
             lines.push(RecognizedLine {
-                text: trimmed.to_owned(),
+                text: joined_text,
                 rect,
-                confidence,
+                confidence: mean_conf,
             });
         }
 

@@ -176,7 +176,8 @@ fn histogram_percentile(hist: &[usize; 256], total: usize, num: usize, den: usiz
 }
 
 /// Normalizes game-UI luminance crops for OCR (`D-08`): inverts light-text-on-dark-background
-/// crops (`median < 128`) and applies a 5th–98th percentile contrast stretch into `0..=255`.
+/// crops (`median < 128`) and applies a 1st–95th percentile contrast stretch (with min/max
+/// fallback for sparse text crops) into `0..=255`.
 pub fn normalize_dark_ui_luma(luma: &[u8]) -> Vec<u8> {
     if luma.is_empty() {
         return Vec::new();
@@ -198,8 +199,16 @@ pub fn normalize_dark_ui_luma(luma: &[u8]) -> Vec<u8> {
         norm_hist[usize::from(v)] = norm_hist[usize::from(v)].saturating_add(1);
     }
 
-    let p_low = histogram_percentile(&norm_hist, polarity_norm.len(), 5, 100);
-    let p_high = histogram_percentile(&norm_hist, polarity_norm.len(), 98, 100);
+    let mut p_low = histogram_percentile(&norm_hist, polarity_norm.len(), 1, 100);
+    let mut p_high = histogram_percentile(&norm_hist, polarity_norm.len(), 95, 100);
+
+    if p_high <= p_low {
+        p_low = norm_hist.iter().position(|&count| count > 0).unwrap_or(0) as u8;
+        p_high = norm_hist
+            .iter()
+            .rposition(|&count| count > 0)
+            .unwrap_or(255) as u8;
+    }
 
     if p_high <= p_low {
         return polarity_norm;
@@ -346,6 +355,21 @@ mod tests {
             normalized_light[95] <= 10,
             "expected dark text preserved, got {}",
             normalized_light[95]
+        );
+
+        // Sparse (< 5%) bright text on dark background still stretches cleanly (fallback avoids flat p5==p98)
+        let mut sparse_dark = vec![34u8; 970];
+        sparse_dark.extend(std::iter::repeat_n(240u8, 30));
+        let normalized_sparse = normalize_dark_ui_luma(&sparse_dark);
+        assert!(
+            normalized_sparse[0] >= 245,
+            "expected sparse dark bg inverted to near-white, got {}",
+            normalized_sparse[0]
+        );
+        assert!(
+            normalized_sparse[985] <= 10,
+            "expected sparse bright text inverted to near-black, got {}",
+            normalized_sparse[985]
         );
 
         // Flat input and empty input never panic or divide by zero
