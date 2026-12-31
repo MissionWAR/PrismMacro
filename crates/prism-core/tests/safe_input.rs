@@ -24,6 +24,7 @@ struct MockDriverState {
     held_keys: BTreeSet<u8>,
     held_buttons: BTreeSet<u8>,
     fail_next_key_up: bool,
+    fail_next_mouse_up: bool,
 }
 
 fn key_tag(key: LogicalKey) -> u8 {
@@ -108,6 +109,13 @@ impl MockDriverHandle {
             .unwrap_or_else(|p| p.into_inner())
             .fail_next_key_up = fail;
     }
+
+    fn set_fail_next_mouse_up(&self, fail: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fail_next_mouse_up = fail;
+    }
 }
 
 struct MockInputDriver {
@@ -168,6 +176,10 @@ impl InputDriver for MockInputDriver {
         let now = self.clock.now_ms();
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.events.push((now, DriverEvent::MouseUp(button)));
+        if guard.fail_next_mouse_up {
+            guard.fail_next_mouse_up = false;
+            return Err(InputError::DeviceBusy);
+        }
         guard.held_buttons.remove(&button_tag(button));
         Ok(())
     }
@@ -542,4 +554,33 @@ fn safe_input_release_all_continues_after_driver_key_up_error() {
             DriverEvent::MouseUp(MouseButton::Left),
         ]
     );
+}
+
+#[test]
+fn safe_input_retains_ledger_entry_on_transient_release_error_so_cleanup_retries() {
+    let clock = FaultClock::new();
+    let (driver, handle) = MockInputDriver::new(Arc::clone(&clock));
+    let mut controller = SafeInputController::new(driver, Arc::clone(&clock));
+
+    controller.key_down_tracked(LogicalKey::W).unwrap();
+    controller.mouse_down_tracked(MouseButton::Left).unwrap();
+
+    // Transient release failures must leave the key and button tracked in the ledger.
+    handle.set_fail_next_key_up(true);
+    assert!(controller.key_up_tracked(LogicalKey::W).is_err());
+    assert_eq!(controller.held_keys(), &[LogicalKey::W]);
+    assert!(!handle.held_keys_is_empty());
+
+    handle.set_fail_next_mouse_up(true);
+    assert_eq!(
+        controller.mouse_up_tracked(MouseButton::Left),
+        Err(InputError::DeviceBusy)
+    );
+    assert_eq!(controller.held_buttons(), &[MouseButton::Left]);
+    assert!(!handle.held_buttons_is_empty());
+
+    // Subsequent release_all_held() / Drop retries and releases both cleanly.
+    drop(controller);
+    assert!(handle.held_keys_is_empty());
+    assert!(handle.held_buttons_is_empty());
 }

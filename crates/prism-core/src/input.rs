@@ -76,11 +76,11 @@ impl<I: InputDriver, C: Clock> SafeInputController<I, C> {
         Ok(())
     }
 
-    /// Releases `key` and removes it from the LIFO ledger if currently tracked.
+    /// Releases `key` and removes it from the LIFO ledger only after driver release succeeds.
     pub fn key_up_tracked(&mut self, key: LogicalKey) -> Result<(), InputError> {
         if let Some(pos) = self.held_keys.iter().rposition(|held| *held == key) {
-            self.held_keys.remove(pos);
             self.driver.key_up(key)?;
+            self.held_keys.remove(pos);
         }
         Ok(())
     }
@@ -95,11 +95,11 @@ impl<I: InputDriver, C: Clock> SafeInputController<I, C> {
         Ok(())
     }
 
-    /// Releases `button` and removes it from the LIFO ledger if currently tracked.
+    /// Releases `button` and removes it from the LIFO ledger only after driver release succeeds.
     pub fn mouse_up_tracked(&mut self, button: MouseButton) -> Result<(), InputError> {
         if let Some(pos) = self.held_buttons.iter().rposition(|held| *held == button) {
-            self.held_buttons.remove(pos);
             self.driver.mouse_up(button)?;
+            self.held_buttons.remove(pos);
         }
         Ok(())
     }
