@@ -1,8 +1,9 @@
 //! Tauri v2 desktop composition root for Prism Macro (`com.prismmacro.app`).
 
+pub mod commands;
 pub mod supervisor;
 
-use prism_protocol::{DEFAULT_PROFILE_NAME, EngineSnapshot, IpcError, RunMode};
+use prism_protocol::RunMode;
 use tauri::Manager;
 
 /// Parsed process launch flags controlling dry-run simulation and single-instance locking.
@@ -40,11 +41,6 @@ pub const fn should_enable_single_instance(options: &LaunchOptions) -> bool {
     !options.dry_run
 }
 
-#[tauri::command]
-fn get_snapshot(state: tauri::State<'_, LaunchOptions>) -> Result<EngineSnapshot, IpcError> {
-    Ok(EngineSnapshot::idle(state.run_mode(), DEFAULT_PROFILE_NAME))
-}
-
 /// Launches the Prism Macro Tauri v2 desktop application.
 pub fn run() {
     let options = parse_launch_options(std::env::args());
@@ -67,7 +63,7 @@ pub fn run() {
             app.manage(options);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot])
+        .invoke_handler(tauri::generate_handler![])
         .run(tauri::generate_context!());
 
     if let Err(err) = result {
