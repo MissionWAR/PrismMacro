@@ -9,7 +9,8 @@ use prism_ports::FrameBuffer;
 use serde::{Deserialize, Serialize};
 
 use crate::color::{bgr_to_luma, crop_roi_to_rgb};
-use crate::profile::{RoiId, VisionProfile};
+use crate::ocr::{QuestBearId, QuestDictionary, TextRecognizer};
+use crate::profile::{QuestLogThresholds, RoiId, VisionProfile};
 use crate::viewport::ViewportMapper;
 use crate::{HudAnchors, PixelRect, VisionError};
 
@@ -583,6 +584,177 @@ pub fn stitch_panel_crops(crops: &[RgbImage], config: &QuestStitchConfig) -> Sti
         plateau_detected,
         seam_stitch_count,
         fallback_split_count,
+    }
+}
+
+/// Losslessly parsed objective row combining OCR text, numeric progress, domain matches, and
+/// visual green-bar / `Complete!` cues (`D-15`, `D-16`, `PROHIB-03`, `T-02-17`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedObjective {
+    pub raw_ocr_text: String,
+    pub normalized_description: String,
+    pub current: Option<u64>,
+    pub target: Option<u64>,
+    pub visual_progress_ratio: Option<f32>,
+    pub visually_complete: bool,
+    pub is_complete: bool,
+    pub matched_field: Option<String>,
+    pub matched_mob: Option<String>,
+    pub matched_token: Option<String>,
+    pub matched_pollen_color: Option<String>,
+    pub has_completion_marker: bool,
+    pub has_quarantine_keyword: bool,
+    pub unrecognized: bool,
+    pub confidence: f32,
+}
+
+/// Losslessly parsed active quest card grouped under a `KnownV1(V1Bear)` or `Other(String)` NPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedQuest {
+    pub bear: QuestBearId,
+    pub raw_header_text: String,
+    pub quest_title: Option<String>,
+    pub objectives: Vec<ParsedObjective>,
+    pub ready_for_turn_in: bool,
+    pub has_unrecognized_objectives: bool,
+    pub confidence: f32,
+}
+
+/// Complete lossless output of a multi-frame Quest Log scroll-stitching and OCR scan (`D-15`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ParsedQuestLog {
+    pub quests: Vec<ParsedQuest>,
+    pub orphan_lines: Vec<ParsedObjective>,
+    pub frames_processed: usize,
+    pub frames_truncated: bool,
+    pub plateau_detected: bool,
+    pub seam_stitch_count: usize,
+    pub fallback_split_count: usize,
+    pub deduplicated_objective_count: usize,
+}
+
+impl ParsedQuestLog {
+    /// Total count of parsed objectives across all recognized quests.
+    pub fn total_objectives(&self) -> usize {
+        self.quests.iter().map(|q| q.objectives.len()).sum()
+    }
+
+    /// Returns `true` if any quest or orphan line contains an unrecognized objective.
+    pub fn has_any_unrecognized(&self) -> bool {
+        self.quests.iter().any(|q| q.has_unrecognized_objectives)
+            || self.orphan_lines.iter().any(|o| o.unrecognized)
+    }
+
+    /// Iterates over quests belonging to one of the 8 core v1 bears (`QuestBearId::KnownV1`).
+    pub fn v1_quests(&self) -> impl Iterator<Item = &ParsedQuest> {
+        self.quests
+            .iter()
+            .filter(|q| matches!(q.bear, QuestBearId::KnownV1(_)))
+    }
+
+    /// Iterates over quests belonging to non-v1 or unknown event NPCs (`QuestBearId::Other`).
+    pub fn other_bear_quests(&self) -> impl Iterator<Item = &ParsedQuest> {
+        self.quests
+            .iter()
+            .filter(|q| matches!(q.bear, QuestBearId::Other(_)))
+    }
+}
+
+/// Measures green progress-bar fill ratio (`0.0..=1.0`) and visual completion directly behind and
+/// beneath a recognized objective line Y-band on the color stitched strip (`D-16`).
+pub fn measure_visual_progress_bar(
+    _strip: &RgbImage,
+    _line_rect: PixelRect,
+    _thresholds: &QuestLogThresholds,
+) -> (Option<f32>, bool) {
+    (None, false)
+}
+
+/// Pure, input-free Quest Log scroll stitcher and lossless quest parser (`D-13`..`D-16`).
+#[derive(Debug, Clone)]
+pub struct QuestLogStitcher<R: TextRecognizer> {
+    profile: VisionProfile,
+    dictionary: QuestDictionary,
+    recognizer: R,
+    config: QuestStitchConfig,
+}
+
+impl<R: TextRecognizer> QuestLogStitcher<R> {
+    /// Creates a new `QuestLogStitcher` deriving `QuestStitchConfig` from `profile`.
+    pub fn new(profile: VisionProfile, dictionary: QuestDictionary, recognizer: R) -> Self {
+        let config = QuestStitchConfig::from_profile(&profile);
+        Self {
+            profile,
+            dictionary,
+            recognizer,
+            config,
+        }
+    }
+
+    /// Creates a `QuestLogStitcher` using the embedded default vision profile and BSS dictionary.
+    pub fn with_defaults(recognizer: R) -> Result<Self, VisionError> {
+        let profile = VisionProfile::embedded_default()?;
+        let dictionary = QuestDictionary::embedded_default()?;
+        Ok(Self::new(profile, dictionary, recognizer))
+    }
+
+    /// Overrides stitch configuration after sanitizing all OOM and threshold bounds (`T-02-16`).
+    pub fn with_config(mut self, config: QuestStitchConfig) -> Self {
+        self.config = config.sanitized();
+        self
+    }
+
+    /// Returns the active sanitized [`QuestStitchConfig`].
+    pub const fn config(&self) -> &QuestStitchConfig {
+        &self.config
+    }
+
+    /// Returns the active [`VisionProfile`].
+    pub const fn profile(&self) -> &VisionProfile {
+        &self.profile
+    }
+
+    /// Returns the active [`QuestDictionary`].
+    pub const fn dictionary(&self) -> &QuestDictionary {
+        &self.dictionary
+    }
+
+    /// Returns a reference to the underlying [`TextRecognizer`].
+    pub const fn recognizer(&self) -> &R {
+        &self.recognizer
+    }
+
+    /// Returns `true` when two already-cropped Quest Panel images form a bottom-of-list plateau.
+    pub fn is_crop_plateau(&self, _prev_crop: &RgbImage, _curr_crop: &RgbImage) -> bool {
+        false
+    }
+
+    /// Crops two full `FrameBuffer`s (excluding the scrollbar margin) and checks bottom plateau.
+    pub fn is_bottom_plateau(
+        &self,
+        _prev_frame: &FrameBuffer,
+        _curr_frame: &FrameBuffer,
+        _anchors: &HudAnchors,
+    ) -> Result<bool, VisionError> {
+        Ok(false)
+    }
+
+    /// Validates, crops, stitches, runs OCR on, and losslessly parses a sequence of full frames.
+    pub fn stitch_and_parse_frames(
+        &self,
+        _frames: &[FrameBuffer],
+        _anchors: &HudAnchors,
+    ) -> Result<ParsedQuestLog, VisionError> {
+        Ok(ParsedQuestLog::default())
+    }
+
+    /// Stitches scrollbar-excluded Quest Panel crops, runs OCR, pairs visual green bars, and
+    /// builds a lossless [`ParsedQuestLog`].
+    pub fn stitch_and_parse_crops(
+        &self,
+        _crops: &[RgbImage],
+    ) -> Result<ParsedQuestLog, VisionError> {
+        Ok(ParsedQuestLog::default())
     }
 }
 

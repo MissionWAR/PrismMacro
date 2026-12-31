@@ -23,6 +23,13 @@ pub use profile::{
     AnchorKind, HueRange, MAX_VISION_TOML_BYTES, NormalizedRoi, RoiId,
     VISION_PROFILE_SCHEMA_VERSION, VisionProfile,
 };
+pub use quest_log::{
+    DEFAULT_MAX_QUEST_SCAN_FRAMES, DEFAULT_MIN_OVERLAP_ROWS, MAX_STITCHED_STRIP_HEIGHT_PX,
+    ParsedObjective, ParsedQuest, ParsedQuestLog, QuestLogStitcher, QuestStitchConfig, SeamMatch,
+    StitchResult, StitchedStripSegment, compute_row_signature, crop_quest_panel_excluding_scrollbar,
+    find_vertical_seam_ncc, is_panel_crop_plateau, measure_visual_progress_bar, panel_crop_mad,
+    stitch_panel_crops,
+};
 pub use viewport::ViewportMapper;
 
 use prism_ports::FrameBuffer;
