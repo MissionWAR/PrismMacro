@@ -1,0 +1,874 @@
+# Declarative canonical Bee Swarm Simulator quest vocabulary (D-16, VISN-03)
+# Shared between Phase 2 OCR normalization (prism-vision) and Phase 6 8-bear quest planning (prism-core).
+# Must remain valid UTF-8 TOML, <= 256 KiB, with unique lowercase snake_case IDs.
+
+schema_version = 1
+game = "bee-swarm-simulator"
+locale = "en-US"
+
+# =============================================================================
+# 8 Core v1 Quest Bears (QUST-01, D-15, D-16)
+# =============================================================================
+
+[[v1_bears]]
+id = "black_bear"
+canonical = "Black Bear"
+aliases = [
+    "Black Bear",
+    "B1ack Bear",
+    "Biack Bear",
+    "BlackBear",
+    "B1ackBear",
+]
+
+[[v1_bears]]
+id = "mother_bear"
+canonical = "Mother Bear"
+aliases = [
+    "Mother Bear",
+    "M0ther Bear",
+    "MotherBear",
+    "M0therBear",
+]
+
+[[v1_bears]]
+id = "brown_bear"
+canonical = "Brown Bear"
+aliases = [
+    "Brown Bear",
+    "Br0wn Bear",
+    "BrownBear",
+    "Br0wnBear",
+]
+
+[[v1_bears]]
+id = "panda_bear"
+canonical = "Panda Bear"
+aliases = [
+    "Panda Bear",
+    "PandaBear",
+    "Panda 8ear",
+]
+
+[[v1_bears]]
+id = "science_bear"
+canonical = "Science Bear"
+aliases = [
+    "Science Bear",
+    "Sc1ence Bear",
+    "Sclence Bear",
+    "ScienceBear",
+]
+
+[[v1_bears]]
+id = "polar_bear"
+canonical = "Polar Bear"
+aliases = [
+    "Polar Bear",
+    "P0lar Bear",
+    "Po1ar Bear",
+    "PolarBear",
+    "P01ar Bear",
+]
+
+[[v1_bears]]
+id = "gifted_bucko_bee"
+canonical = "Gifted Bucko Bee"
+aliases = [
+    "Gifted Bucko Bee",
+    "Bucko Bee",
+    "Gifted Bucko",
+    "Buck0 Bee",
+    "G1fted Bucko Bee",
+    "Gifted Buck0 Bee",
+]
+
+[[v1_bears]]
+id = "gifted_riley_bee"
+canonical = "Gifted Riley Bee"
+aliases = [
+    "Gifted Riley Bee",
+    "Riley Bee",
+    "Gifted Riley",
+    "R1ley Bee",
+    "Ri1ey Bee",
+    "G1fted Riley Bee",
+    "Gifted R1ley Bee",
+]
+
+# =============================================================================
+# Known Non-Core Quest Givers (classified as QuestBearId::Other per D-15)
+# =============================================================================
+
+[[known_other_bears]]
+id = "spirit_bear"
+canonical = "Spirit Bear"
+aliases = [
+    "Spirit Bear",
+    "Sp1rit Bear",
+    "Spir1t Bear",
+    "SpiritBear",
+]
+
+[[known_other_bears]]
+id = "onett"
+canonical = "Onett"
+aliases = [
+    "Onett",
+    "0nett",
+    "Onett's",
+]
+
+[[known_other_bears]]
+id = "dapper_bear"
+canonical = "Dapper Bear"
+aliases = [
+    "Dapper Bear",
+    "DapperBear",
+]
+
+[[known_other_bears]]
+id = "robo_bear"
+canonical = "Robo Bear"
+aliases = [
+    "Robo Bear",
+    "R0bo Bear",
+    "Rob0 Bear",
+    "RoboBear",
+]
+
+[[known_other_bears]]
+id = "gummy_bear"
+canonical = "Gummy Bear"
+aliases = [
+    "Gummy Bear",
+    "GummyBear",
+]
+
+[[known_other_bears]]
+id = "bee_bear"
+canonical = "Bee Bear"
+aliases = [
+    "Bee Bear",
+    "BeeBear",
+]
+
+[[known_other_bears]]
+id = "sun_bear"
+canonical = "Sun Bear"
+aliases = [
+    "Sun Bear",
+    "SunBear",
+]
+
+[[known_other_bears]]
+id = "bubble_bee_man"
+canonical = "Bubble Bee Man"
+aliases = [
+    "Bubble Bee Man",
+    "Bubb1e Bee Man",
+    "BBM",
+]
+
+[[known_other_bears]]
+id = "stick_bug"
+canonical = "Stick Bug"
+aliases = [
+    "Stick Bug",
+    "St1ck Bug",
+    "StickBug",
+]
+
+[[known_other_bears]]
+id = "honey_bee"
+canonical = "Honey Bee"
+aliases = [
+    "Honey Bee",
+    "H0ney Bee",
+    "HoneyBee",
+]
+
+# =============================================================================
+# 17 Canonical BSS Fields Across All 6 Bee Gates (CORE-02, D-16)
+# =============================================================================
+
+[[fields]]
+id = "sunflower"
+canonical = "Sunflower Field"
+gate_bees = 0
+aliases = [
+    "Sunflower Field",
+    "Sunflower",
+    "Sunf1ower Field",
+    "Sunfl0wer Field",
+    "Sunflower Fie1d",
+]
+
+[[fields]]
+id = "dandelion"
+canonical = "Dandelion Field"
+gate_bees = 0
+aliases = [
+    "Dandelion Field",
+    "Dandelion",
+    "Dande1ion Field",
+    "Dandeli0n Field",
+    "Dandelion Fie1d",
+]
+
+[[fields]]
+id = "mushroom"
+canonical = "Mushroom Field"
+gate_bees = 0
+aliases = [
+    "Mushroom Field",
+    "Mushroom",
+    "Mushr00m Field",
+    "Mushro0m Field",
+    "Mushroom Fie1d",
+]
+
+[[fields]]
+id = "blue_flower"
+canonical = "Blue Flower Field"
+gate_bees = 0
+aliases = [
+    "Blue Flower Field",
+    "Blue Flower",
+    "B1ue Flower Field",
+    "Blue F1ower Field",
+    "Blue Fl0wer Field",
+    "Blue Flower Fie1d",
+]
+
+[[fields]]
+id = "clover"
+canonical = "Clover Field"
+gate_bees = 0
+aliases = [
+    "Clover Field",
+    "Clover",
+    "C1over Field",
+    "Cl0ver Field",
+    "Clover Fie1d",
+]
+
+[[fields]]
+id = "spider"
+canonical = "Spider Field"
+gate_bees = 5
+aliases = [
+    "Spider Field",
+    "Spider",
+    "Sp1der Field",
+    "Spider Fie1d",
+]
+
+[[fields]]
+id = "strawberry"
+canonical = "Strawberry Field"
+gate_bees = 5
+aliases = [
+    "Strawberry Field",
+    "Strawberry",
+    "Strawberry Fie1d",
+    "Strawberrv Field",
+]
+
+[[fields]]
+id = "bamboo"
+canonical = "Bamboo Field"
+gate_bees = 5
+aliases = [
+    "Bamboo Field",
+    "Bamboo",
+    "Bamb00 Field",
+    "Bambo0 Field",
+    "Bamboo Fie1d",
+]
+
+[[fields]]
+id = "pineapple"
+canonical = "Pineapple Patch"
+gate_bees = 10
+aliases = [
+    "Pineapple Patch",
+    "Pineapple Field",
+    "Pineapple",
+    "P1neapple Patch",
+    "Pineapp1e Patch",
+]
+
+[[fields]]
+id = "stump"
+canonical = "Stump Field"
+gate_bees = 10
+aliases = [
+    "Stump Field",
+    "Stump",
+    "Stump Fie1d",
+]
+
+[[fields]]
+id = "cactus"
+canonical = "Cactus Field"
+gate_bees = 15
+aliases = [
+    "Cactus Field",
+    "Cactus",
+    "Cactus Fie1d",
+]
+
+[[fields]]
+id = "pumpkin"
+canonical = "Pumpkin Patch"
+gate_bees = 15
+aliases = [
+    "Pumpkin Patch",
+    "Pumpkin Field",
+    "Pumpkin",
+    "Pumpk1n Patch",
+]
+
+[[fields]]
+id = "pine_tree"
+canonical = "Pine Tree Forest"
+gate_bees = 15
+aliases = [
+    "Pine Tree Forest",
+    "Pine Tree Field",
+    "Pine Tree",
+    "P1ne Tree Forest",
+    "Pine Tree F0rest",
+]
+
+[[fields]]
+id = "rose"
+canonical = "Rose Field"
+gate_bees = 15
+aliases = [
+    "Rose Field",
+    "Rose",
+    "R0se Field",
+    "Rose Fie1d",
+]
+
+[[fields]]
+id = "mountain_top"
+canonical = "Mountain Top Field"
+gate_bees = 25
+aliases = [
+    "Mountain Top Field",
+    "Mountain Top",
+    "M0untain Top Field",
+    "Mounta1n Top Field",
+    "Mountain T0p Field",
+    "Mountain Top Fie1d",
+]
+
+[[fields]]
+id = "coconut"
+canonical = "Coconut Field"
+gate_bees = 35
+aliases = [
+    "Coconut Field",
+    "Coconut",
+    "C0conut Field",
+    "Coc0nut Field",
+    "Coconut Fie1d",
+]
+
+[[fields]]
+id = "pepper"
+canonical = "Pepper Patch"
+gate_bees = 35
+aliases = [
+    "Pepper Patch",
+    "Pepper Field",
+    "Pepper",
+    "Pepper Patcn",
+]
+
+# =============================================================================
+# Canonical BSS Mobs (QUST-04, D-16)
+# =============================================================================
+
+[[mobs]]
+id = "ladybug"
+canonical = "Ladybug"
+plural = "Ladybugs"
+aliases = [
+    "Ladybug",
+    "Ladybugs",
+    "1adybug",
+    "Ladybuq",
+]
+
+[[mobs]]
+id = "rhino_beetle"
+canonical = "Rhino Beetle"
+plural = "Rhino Beetles"
+aliases = [
+    "Rhino Beetle",
+    "Rhino Beetles",
+    "Rhino Beelte",
+    "Rhino Beeltes",
+    "Rh1no Beetle",
+    "Rhin0 Beetle",
+    "Rhino Beet1e",
+]
+
+[[mobs]]
+id = "spider"
+canonical = "Spider"
+plural = "Spiders"
+aliases = [
+    "Spider",
+    "Spiders",
+    "Sp1der",
+    "Sp1ders",
+]
+
+[[mobs]]
+id = "mantis"
+canonical = "Mantis"
+plural = "Mantises"
+aliases = [
+    "Mantis",
+    "Mantises",
+    "Mant1s",
+    "Mant1ses",
+]
+
+[[mobs]]
+id = "scorpion"
+canonical = "Scorpion"
+plural = "Scorpions"
+aliases = [
+    "Scorpion",
+    "Scorpions",
+    "Sc0rpion",
+    "Scorpi0n",
+    "Scorp1on",
+]
+
+[[mobs]]
+id = "werewolf"
+canonical = "Werewolf"
+plural = "Werewolves"
+aliases = [
+    "Werewolf",
+    "Werewolves",
+    "Werew0lf",
+    "Werewo1f",
+    "Werew0lves",
+]
+
+[[mobs]]
+id = "king_beetle"
+canonical = "King Beetle"
+plural = "King Beetles"
+aliases = [
+    "King Beetle",
+    "King Beetles",
+    "K1ng Beetle",
+    "King Beelte",
+]
+
+[[mobs]]
+id = "tunnel_bear"
+canonical = "Tunnel Bear"
+plural = "Tunnel Bears"
+aliases = [
+    "Tunnel Bear",
+    "Tunnel Bears",
+    "Tunne1 Bear",
+]
+
+[[mobs]]
+id = "mondo_chick"
+canonical = "Mondo Chick"
+plural = "Mondo Chicks"
+aliases = [
+    "Mondo Chick",
+    "Mondo Chicks",
+    "M0ndo Chick",
+    "Mond0 Chick",
+]
+
+[[mobs]]
+id = "aphid"
+canonical = "Aphid"
+plural = "Aphids"
+aliases = [
+    "Aphid",
+    "Aphids",
+    "Aph1d",
+    "Aph1ds",
+]
+
+[[mobs]]
+id = "ant"
+canonical = "Ant"
+plural = "Ants"
+aliases = [
+    "Ant",
+    "Ants",
+]
+
+[[mobs]]
+id = "fire_ant"
+canonical = "Fire Ant"
+plural = "Fire Ants"
+aliases = [
+    "Fire Ant",
+    "Fire Ants",
+    "F1re Ant",
+    "F1re Ants",
+]
+
+[[mobs]]
+id = "army_ant"
+canonical = "Army Ant"
+plural = "Army Ants"
+aliases = [
+    "Army Ant",
+    "Army Ants",
+]
+
+[[mobs]]
+id = "giant_ant"
+canonical = "Giant Ant"
+plural = "Giant Ants"
+aliases = [
+    "Giant Ant",
+    "Giant Ants",
+    "G1ant Ant",
+    "G1ant Ants",
+]
+
+[[mobs]]
+id = "flying_ant"
+canonical = "Flying Ant"
+plural = "Flying Ants"
+aliases = [
+    "Flying Ant",
+    "Flying Ants",
+    "F1ying Ant",
+    "Fly1ng Ant",
+]
+
+# =============================================================================
+# Ability & Reward Token Families (D-16)
+# =============================================================================
+
+[[token_families]]
+id = "ability_token"
+canonical = "Ability Token"
+aliases = [
+    "Ability Token",
+    "Ability Tokens",
+    "Ab1lity Token",
+    "Abi1ity Token",
+    "Ability T0ken",
+]
+
+[[token_families]]
+id = "red_boost"
+canonical = "Red Boost"
+aliases = [
+    "Red Boost",
+    "Red Boost Token",
+    "Red Boost Tokens",
+    "Red B00st",
+]
+
+[[token_families]]
+id = "blue_boost"
+canonical = "Blue Boost"
+aliases = [
+    "Blue Boost",
+    "Blue Boost Token",
+    "Blue Boost Tokens",
+    "B1ue Boost",
+    "Blue B00st",
+]
+
+[[token_families]]
+id = "white_boost"
+canonical = "White Boost"
+aliases = [
+    "White Boost",
+    "White Boost Token",
+    "White Boost Tokens",
+    "Wh1te Boost",
+    "White B00st",
+]
+
+[[token_families]]
+id = "buzz_bomb"
+canonical = "Buzz Bomb"
+aliases = [
+    "Buzz Bomb",
+    "Buzz Bomb Token",
+    "Buzz Bomb Tokens",
+    "Bomb",
+    "Bomb Token",
+    "Bomb Tokens",
+    "Red Bomb",
+    "Blue Bomb",
+    "Buzz B0mb",
+]
+
+[[token_families]]
+id = "focus"
+canonical = "Focus"
+aliases = [
+    "Focus",
+    "Focus Token",
+    "Focus Tokens",
+    "F0cus",
+]
+
+[[token_families]]
+id = "haste"
+canonical = "Haste"
+aliases = [
+    "Haste",
+    "Haste Token",
+    "Haste Tokens",
+    "Haste+",
+]
+
+[[token_families]]
+id = "honey_token"
+canonical = "Honey Token"
+aliases = [
+    "Honey Token",
+    "Honey Tokens",
+    "H0ney Token",
+    "Honey T0ken",
+]
+
+[[token_families]]
+id = "pollen_mark"
+canonical = "Pollen Mark"
+aliases = [
+    "Pollen Mark",
+    "Pollen Mark Token",
+    "Po11en Mark",
+    "P0llen Mark",
+]
+
+[[token_families]]
+id = "honey_mark"
+canonical = "Honey Mark"
+aliases = [
+    "Honey Mark",
+    "Honey Mark Token",
+    "H0ney Mark",
+]
+
+[[token_families]]
+id = "melody"
+canonical = "Melody"
+aliases = [
+    "Melody",
+    "Melody Token",
+    "Melody Tokens",
+    "Me1ody",
+    "Mel0dy",
+]
+
+[[token_families]]
+id = "token_link"
+canonical = "Token Link"
+aliases = [
+    "Token Link",
+    "Token Link Token",
+    "Token Links",
+    "T0ken Link",
+    "Token L1nk",
+]
+
+[[token_families]]
+id = "rage"
+canonical = "Rage"
+aliases = [
+    "Rage",
+    "Rage Token",
+    "Rage Tokens",
+]
+
+[[token_families]]
+id = "fuzz_bomb"
+canonical = "Fuzz Bomb"
+aliases = [
+    "Fuzz Bomb",
+    "Fuzz Bomb Token",
+    "Fuzz B0mb",
+]
+
+[[token_families]]
+id = "bubbles"
+canonical = "Bubbles"
+aliases = [
+    "Bubbles",
+    "Bubble",
+    "Bubb1es",
+]
+
+[[token_families]]
+id = "flames"
+canonical = "Flames"
+aliases = [
+    "Flames",
+    "Flame",
+    "F1ames",
+]
+
+[[token_families]]
+id = "inspire"
+canonical = "Inspire"
+aliases = [
+    "Inspire",
+    "Inspire Token",
+    "Insp1re",
+]
+
+[[token_families]]
+id = "treat_token"
+canonical = "Treat Token"
+aliases = [
+    "Treat Token",
+    "Treat Tokens",
+    "Treat T0ken",
+]
+
+[[token_families]]
+id = "royal_jelly_token"
+canonical = "Royal Jelly Token"
+aliases = [
+    "Royal Jelly Token",
+    "Royal Jelly Tokens",
+    "R0yal Jelly Token",
+    "Royal Je11y Token",
+]
+
+# =============================================================================
+# 4 Pollen Colors (D-16)
+# =============================================================================
+
+[[pollen_colors]]
+id = "red"
+canonical = "Red Pollen"
+aliases = [
+    "Red Pollen",
+    "Red",
+    "Red Po11en",
+    "Red P0llen",
+]
+
+[[pollen_colors]]
+id = "blue"
+canonical = "Blue Pollen"
+aliases = [
+    "Blue Pollen",
+    "Blue",
+    "B1ue Pollen",
+    "Blue Po11en",
+    "Blue P0llen",
+]
+
+[[pollen_colors]]
+id = "white"
+canonical = "White Pollen"
+aliases = [
+    "White Pollen",
+    "White",
+    "Wh1te Pollen",
+    "White Po11en",
+    "White P0llen",
+]
+
+[[pollen_colors]]
+id = "any"
+canonical = "Pollen"
+aliases = [
+    "Pollen",
+    "Po11en",
+    "P0llen",
+    "P011en",
+]
+
+# =============================================================================
+# Objective Keywords & Quarantine Markers (D-16, QUST-05)
+# =============================================================================
+
+[keywords]
+treat_keywords = [
+    "Treats",
+    "Treat",
+    "Sunflower Seed",
+    "Strawberry",
+    "Blueberry",
+    "Pineapple",
+    "Bitterberry",
+    "Neonberry",
+    "Moon Charm",
+    "Gingerbread Bear",
+    "Star Treat",
+    "Feed",
+]
+goo_keywords = [
+    "Goo",
+    "Gumdrop",
+    "Gumdrops",
+    "Gummy",
+]
+booster_keywords = [
+    "Field Booster",
+    "Blue Field Booster",
+    "Red Field Booster",
+    "Mountain Top Field Booster",
+    "Booster",
+]
+completion_markers = [
+    "Complete!",
+    "Complete",
+    "Completed",
+    "Done!",
+]
+quarantine_keywords = [
+    "Royal Jelly",
+    "Star Treat",
+    "Discover",
+    "Badge",
+    "Blender",
+    "Ant Challenge",
+    "Feed",
+    "Bloom",
+    "Sticker",
+    "Puffshroom",
+]
+
+# =============================================================================
+# Fuzzy Similarity Thresholds (strsim normalized_damerau_levenshtein)
+# =============================================================================
+
+[fuzzy_thresholds]
+bear_min_similarity = 0.80
+field_min_similarity = 0.82
+mob_min_similarity = 0.82
+token_min_similarity = 0.82
+line_dedup_min_similarity = 0.88
+
+# =============================================================================
+# OCR Numeric Confusion Substitutions (applied strictly inside numeric spans, D-08)
+# =============================================================================
+
+[ocr_numeric_substitutions]
+zero_chars = ["O", "o", "D"]
+one_chars = ["I", "l", "|"]
+five_chars = ["S", "s"]
+strip_separators = [",", ".", " "]
