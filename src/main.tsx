@@ -3,11 +3,13 @@ import { createRoot } from "react-dom/client";
 import "./index.css";
 import { App } from "@/App";
 
-const rootEl = document.getElementById("root");
-if (rootEl !== null) {
-  createRoot(rootEl).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+const rootElement = document.getElementById("root");
+if (rootElement === null) {
+  throw new Error("Root container '#root' was not found in document.");
 }
+
+createRoot(rootElement).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
