@@ -17,7 +17,7 @@ use prism_protocol::{
     LogEvent, LogLevel, MacroCommand, RunMode, SNAPSHOT_MIN_INTERVAL_MS,
 };
 #[cfg(test)]
-use prism_sim_harness::RecorderHandle;
+use prism_sim_harness::{FaultKind, RecorderHandle, VirtualClock};
 use prism_sim_harness::{DryRunBundle, build_dry_run_runner_with_retention};
 use prism_vision::StubVisionPipeline;
 
@@ -164,6 +164,14 @@ impl SupervisorEngine {
             Self::Live(_) => None,
         }
     }
+
+    #[cfg(test)]
+    fn dry_run_clock(&self) -> Option<Arc<VirtualClock>> {
+        match self {
+            Self::DryRun(bundle) => Some(Arc::clone(&bundle.clock)),
+            Self::Live(_) => None,
+        }
+    }
 }
 
 struct SupervisorState {
@@ -220,8 +228,10 @@ fn worker_loop(shared: Arc<SupervisorShared>) {
                 break;
             }
             if guard.engine.lifecycle() == LifecycleState::Running {
-                match guard.engine.tick() {
-                    Ok(report) => {
+                let tick_result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guard.engine.tick()));
+                match tick_result {
+                    Ok(Ok(report)) => {
                         if report.snapshot.lifecycle != LifecycleState::Running {
                             shared.is_running.store(false, Ordering::Release);
                         }
@@ -233,7 +243,7 @@ fn worker_loop(shared: Arc<SupervisorShared>) {
                         }
                         emit_logs = report.logs;
                     }
-                    Err(engine_err) => {
+                    Ok(Err(engine_err)) => {
                         let ipc_err = IpcError::from(engine_err);
                         let snapshot = guard
                             .engine
@@ -246,6 +256,21 @@ fn worker_loop(shared: Arc<SupervisorShared>) {
                             LogLevel::Error,
                             LOG_TARGET_SUPERVISOR,
                             ipc_err.message,
+                        ));
+                        emit_snapshot = Some(snapshot);
+                    }
+                    Err(_panic_payload) => {
+                        let snapshot = guard
+                            .engine
+                            .apply_command(MacroCommand::Stop)
+                            .unwrap_or_else(|_| guard.engine.snapshot());
+                        shared.is_running.store(false, Ordering::Release);
+                        guard.throttle.force_emit_at(&snapshot, Instant::now());
+                        emit_logs.push(LogEvent::new(
+                            snapshot.virtual_ms,
+                            LogLevel::Error,
+                            LOG_TARGET_SUPERVISOR,
+                            "Macro worker recovered from an unexpected internal error; all held inputs were released.",
                         ));
                         emit_snapshot = Some(snapshot);
                     }
@@ -492,6 +517,12 @@ impl MacroSupervisor {
     pub(crate) fn dry_run_recorder(&self) -> Option<RecorderHandle> {
         let guard = lock_unpoisoned(&self.shared.state);
         guard.engine.dry_run_recorder()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dry_run_clock(&self) -> Option<Arc<VirtualClock>> {
+        let guard = lock_unpoisoned(&self.shared.state);
+        guard.engine.dry_run_clock()
     }
 }
 
@@ -805,5 +836,65 @@ mod tests {
             0,
             "Drop must guarantee zero held keys"
         );
+    }
+
+    #[test]
+    fn supervisor_recovers_from_mid_hold_tick_panic_releases_keys_and_keeps_worker_alive() {
+        let temp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(temp.path().to_path_buf());
+        let sink = RecordingTelemetrySink::new();
+        let supervisor = MacroSupervisor::new(RunMode::DryRun, store, sink.clone()).unwrap();
+        let recorder = supervisor.dry_run_recorder().unwrap();
+        let clock = supervisor.dry_run_clock().unwrap();
+
+        // Schedule a simulated panic halfway through the first 200ms HoldKey(W) step.
+        clock.schedule_fault(100, FaultKind::SimulatedPanic);
+
+        supervisor.start_macro().unwrap();
+
+        let recovered = sink.wait_until(Duration::from_secs(2), |rec| {
+            rec.logs.iter().any(|l| {
+                l.level == LogLevel::Error && l.message.contains("all held inputs were released")
+            }) && rec
+                .snapshots
+                .last()
+                .is_some_and(|(_, s)| s.lifecycle == LifecycleState::Idle)
+        });
+        assert!(
+            recovered,
+            "expected worker_loop to catch panic, emit Error log, and transition to Idle"
+        );
+
+        assert!(
+            recorder.peak_held_count() >= 1,
+            "expected at least one key to be actively held when the panic fired"
+        );
+        assert_eq!(
+            recorder.held_count(),
+            0,
+            "panic recovery must release all held inputs"
+        );
+
+        let idle_snap = supervisor.get_snapshot().unwrap();
+        assert_eq!(idle_snap.lifecycle, LifecycleState::Idle);
+        assert_eq!(idle_snap.held_key_count, 0);
+
+        // Worker thread must still be alive and able to start and tick again cleanly.
+        let restarted = supervisor.start_macro().unwrap();
+        assert_eq!(restarted.lifecycle, LifecycleState::Running);
+
+        let resumed_ticking = sink.wait_until(Duration::from_secs(2), |rec| {
+            rec.snapshots
+                .iter()
+                .any(|(_, s)| s.lifecycle == LifecycleState::Running && s.tick_count >= 2)
+        });
+        assert!(
+            resumed_ticking,
+            "worker thread must remain alive and continue ticking after panic recovery"
+        );
+
+        let stopped = supervisor.stop_macro().unwrap();
+        assert_eq!(stopped.lifecycle, LifecycleState::Idle);
+        assert_eq!(recorder.held_count(), 0);
     }
 }
