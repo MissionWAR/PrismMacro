@@ -8,11 +8,12 @@ use prism_ports::{
     SignalState, WindowId,
 };
 use prism_vision::{
-    HudAnchors, ParsedQuestLog, QuestLogStitcher, TextRecognizer, VisionError, VisionProfile,
+    HudAnchors, ParsedQuestLog, QuestLogStitcher, RoiId, TextRecognizer, ViewportMapper,
+    VisionError, VisionProfile, validate_frame_buffer,
 };
 use thiserror::Error;
 
-use crate::input::SafeInputController;
+use crate::input::{SafeInputController, StepOutcome};
 
 /// Default maximum downward scroll steps per Quest Log scan.
 pub const DEFAULT_MAX_SCROLL_STEPS: usize = 20;
@@ -58,8 +59,57 @@ pub enum QuestScanError {
 impl QuestScanError {
     /// Returns a sanitized, path-free diagnostic detail string safe for IPC/logging.
     pub fn sanitized_detail(&self) -> String {
-        let _ = self;
-        String::new()
+        match self {
+            Self::Capture(err) => match err {
+                CaptureError::WindowNotFound => "capture=window_not_found".to_owned(),
+                CaptureError::CaptureFailed(_) => "capture=capture_failed".to_owned(),
+                CaptureError::Unsupported(_) => "capture=unsupported".to_owned(),
+            },
+            Self::Vision(err) => match err {
+                VisionError::InvalidFrameDimensions { width, height } => {
+                    format!("vision=invalid_frame_dimensions width={width} height={height}")
+                }
+                VisionError::InvalidPixelBufferLen { expected, actual } => {
+                    format!("vision=invalid_pixel_buffer_len expected={expected} actual={actual}")
+                }
+                VisionError::InvalidDpiScale { reason } => {
+                    format!("vision=invalid_dpi_scale detail={reason}")
+                }
+                VisionError::InvalidProfile(detail) => {
+                    format!("vision=invalid_profile detail={detail}")
+                }
+                VisionError::InvalidDictionary(detail) => {
+                    format!("vision=invalid_dictionary detail={detail}")
+                }
+                VisionError::ModelIntegrityMismatch => {
+                    "vision=model_integrity_mismatch".to_owned()
+                }
+                VisionError::ModelLoadFailed(detail) => {
+                    format!("vision=model_load_failed detail={detail}")
+                }
+                VisionError::OcrFailed(detail) => format!("vision=ocr_failed detail={detail}"),
+            },
+            Self::Input(err) => match err {
+                InputError::DeviceBusy => "input=device_busy".to_owned(),
+                InputError::InvalidCoordinate(_) => "input=invalid_coordinate".to_owned(),
+                InputError::SynthesisFailed(_) => "input=synthesis_failed".to_owned(),
+                InputError::Unsupported(_) => "input=unsupported".to_owned(),
+            },
+        }
+    }
+}
+
+fn canonicalize_unit_f32(value: f32) -> f32 {
+    let clamped = value.clamp(0.0, 1.0);
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
+fn sanitize_cursor_override(override_norm: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let (x, y) = override_norm?;
+    if x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+        Some((canonicalize_unit_f32(x), canonicalize_unit_f32(y)))
+    } else {
+        None
     }
 }
 
@@ -92,7 +142,31 @@ impl Default for QuestScanConfig {
 impl QuestScanConfig {
     /// Clamps all scroll, reset, settle, plateau, and cursor fields into safe bounds (`T-02-18`).
     pub fn sanitized(self) -> Self {
-        self
+        let scroll_notches_per_step = if self.scroll_notches_per_step == 0 {
+            DEFAULT_SCROLL_NOTCHES_PER_STEP
+        } else {
+            -(self.scroll_notches_per_step.saturating_abs().clamp(1, 24))
+        };
+
+        let reset_top_notches_per_step = if self.reset_top_notches_per_step == 0 {
+            DEFAULT_RESET_TOP_NOTCHES_PER_STEP
+        } else {
+            self.reset_top_notches_per_step
+                .saturating_abs()
+                .clamp(1, 24)
+        };
+
+        Self {
+            max_scroll_steps: self.max_scroll_steps.clamp(1, HARD_MAX_SCROLL_STEPS),
+            scroll_notches_per_step,
+            reset_to_top_steps: self.reset_to_top_steps.min(HARD_MAX_RESET_TOP_STEPS),
+            reset_top_notches_per_step,
+            settle_delay: self
+                .settle_delay
+                .min(Duration::from_millis(MAX_SCROLL_SETTLE_MS)),
+            plateau_consecutive_frames: self.plateau_consecutive_frames.clamp(2, 8),
+            cursor_override_norm: sanitize_cursor_override(self.cursor_override_norm),
+        }
     }
 }
 
@@ -147,24 +221,47 @@ impl QuestLogScanner {
     /// Resolves a normalized `(0.0..=1.0, 0.0..=1.0)` hover coordinate centered in the
     /// non-scrollbar interior of `RoiId::QuestPanel` (or returns a valid `override_norm`).
     pub fn compute_panel_hover_point(
-        _frame: &FrameBuffer,
-        _profile: &VisionProfile,
-        _anchors: &HudAnchors,
-        _override_norm: Option<(f32, f32)>,
+        frame: &FrameBuffer,
+        profile: &VisionProfile,
+        anchors: &HudAnchors,
+        override_norm: Option<(f32, f32)>,
     ) -> (f32, f32) {
-        (0.0, 0.0)
+        if let Some(valid) = sanitize_cursor_override(override_norm) {
+            return valid;
+        }
+
+        let rect = ViewportMapper::new(profile)
+            .resolve_roi(frame, anchors, RoiId::QuestPanel)
+            .clamp_to(frame.width, frame.height);
+
+        let raw_margin = profile.thresholds.quest_log.scrollbar_margin_frac;
+        let margin = if raw_margin.is_finite() {
+            raw_margin.clamp(0.0, 0.40)
+        } else {
+            0.09
+        };
+
+        let trim_px = ((rect.width as f32) * margin).round() as u32;
+        let usable_w = rect.width.saturating_sub(trim_px).max(1);
+
+        let cx = (rect.x as f32) + (usable_w as f32) * 0.5;
+        let cy = (rect.y as f32) + (rect.height as f32) * 0.5;
+
+        let fw = frame.width.max(1) as f32;
+        let fh = frame.height.max(1) as f32;
+        (canonicalize_unit_f32(cx / fw), canonicalize_unit_f32(cy / fh))
     }
 
     /// Executes a bounded, interruptible Quest Log scroll-and-stitch scan across the Hexagonal
     /// boundary (`D-13`, `PROHIB-04`, `T-02-18`, `T-02-19`).
     pub fn scan<I, C, S, R>(
         &self,
-        _input: &mut SafeInputController<I, C>,
-        _capture: &S,
-        _window: WindowId,
-        _anchors: &HudAnchors,
-        _stitcher: &QuestLogStitcher<R>,
-        _signal: &RunSignal,
+        input: &mut SafeInputController<I, C>,
+        capture: &S,
+        window: WindowId,
+        anchors: &HudAnchors,
+        stitcher: &QuestLogStitcher<R>,
+        signal: &RunSignal,
     ) -> Result<QuestScanOutcome, QuestScanError>
     where
         I: InputDriver,
@@ -172,8 +269,196 @@ impl QuestLogScanner {
         S: ScreenCapture,
         R: TextRecognizer,
     {
-        Ok(QuestScanOutcome::Interrupted(SignalState::Running))
+        let cfg = self.config.sanitized();
+
+        // Step A: Pre-flight interruption check + initial probe capture.
+        if let Some(state) = check_interrupted(input, signal) {
+            return Ok(QuestScanOutcome::Interrupted(state));
+        }
+
+        let probe_frame = capture_and_validate(input, capture, window)?;
+        let mut frames_captured = 1usize;
+
+        // Step B: Position cursor inside Quest Panel non-scrollbar interior & settle.
+        let hover_cursor_norm = Self::compute_panel_hover_point(
+            &probe_frame,
+            stitcher.profile(),
+            anchors,
+            cfg.cursor_override_norm,
+        );
+        match input.move_mouse_normalized(hover_cursor_norm.0, hover_cursor_norm.1, signal) {
+            Ok(StepOutcome::Completed) => {}
+            Ok(StepOutcome::Interrupted(state)) => {
+                return Ok(QuestScanOutcome::Interrupted(state));
+            }
+            Err(err) => {
+                input.release_all_held();
+                return Err(QuestScanError::Input(err));
+            }
+        }
+        if let StepOutcome::Interrupted(state) = input.wait(cfg.settle_delay, signal) {
+            return Ok(QuestScanOutcome::Interrupted(state));
+        }
+
+        // Step C: Optional bounded reset-to-top pre-pass.
+        let mut top_frame = probe_frame;
+        let mut reset_steps_executed = 0usize;
+        for _ in 0..cfg.reset_to_top_steps {
+            if let Some(state) = check_interrupted(input, signal) {
+                return Ok(QuestScanOutcome::Interrupted(state));
+            }
+            match input.scroll_mouse(cfg.reset_top_notches_per_step, signal) {
+                Ok(StepOutcome::Completed) => {}
+                Ok(StepOutcome::Interrupted(state)) => {
+                    return Ok(QuestScanOutcome::Interrupted(state));
+                }
+                Err(err) => {
+                    input.release_all_held();
+                    return Err(QuestScanError::Input(err));
+                }
+            }
+            if let StepOutcome::Interrupted(state) = input.wait(cfg.settle_delay, signal) {
+                return Ok(QuestScanOutcome::Interrupted(state));
+            }
+            if let Some(state) = check_interrupted(input, signal) {
+                return Ok(QuestScanOutcome::Interrupted(state));
+            }
+
+            let next_top = capture_and_validate(input, capture, window)?;
+            frames_captured = frames_captured.saturating_add(1);
+            reset_steps_executed = reset_steps_executed.saturating_add(1);
+
+            let is_same = match stitcher.is_bottom_plateau(&top_frame, &next_top, anchors) {
+                Ok(same) => same,
+                Err(err) => {
+                    input.release_all_held();
+                    return Err(QuestScanError::Vision(err));
+                }
+            };
+            top_frame = next_top;
+            if is_same {
+                break;
+            }
+        }
+
+        // Step D: Bounded downward scroll-and-capture loop.
+        let stitcher_step_cap = stitcher.config().max_frames.saturating_sub(1).max(1);
+        let effective_max_steps = cfg.max_scroll_steps.min(stitcher_step_cap);
+
+        let mut frames = Vec::with_capacity(effective_max_steps.saturating_add(1));
+        frames.push(top_frame);
+
+        let mut unchanged_run_len = 1usize;
+        let mut scroll_steps_executed = 0usize;
+        let mut plateau_reached = false;
+
+        while scroll_steps_executed < effective_max_steps {
+            if let Some(state) = check_interrupted(input, signal) {
+                return Ok(QuestScanOutcome::Interrupted(state));
+            }
+            match input.scroll_mouse(cfg.scroll_notches_per_step, signal) {
+                Ok(StepOutcome::Completed) => {}
+                Ok(StepOutcome::Interrupted(state)) => {
+                    return Ok(QuestScanOutcome::Interrupted(state));
+                }
+                Err(err) => {
+                    input.release_all_held();
+                    return Err(QuestScanError::Input(err));
+                }
+            }
+            if let StepOutcome::Interrupted(state) = input.wait(cfg.settle_delay, signal) {
+                return Ok(QuestScanOutcome::Interrupted(state));
+            }
+            if let Some(state) = check_interrupted(input, signal) {
+                return Ok(QuestScanOutcome::Interrupted(state));
+            }
+
+            let next_frame = match capture.capture_client_frame(window) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    input.release_all_held();
+                    return Err(QuestScanError::Capture(err));
+                }
+            };
+            frames_captured = frames_captured.saturating_add(1);
+            scroll_steps_executed = scroll_steps_executed.saturating_add(1);
+
+            let is_same = match frames.last() {
+                Some(prev_frame) => match stitcher.is_bottom_plateau(prev_frame, &next_frame, anchors)
+                {
+                    Ok(same) => same,
+                    Err(err) => {
+                        input.release_all_held();
+                        return Err(QuestScanError::Vision(err));
+                    }
+                },
+                None => false,
+            };
+
+            frames.push(next_frame);
+
+            if is_same {
+                unchanged_run_len = unchanged_run_len.saturating_add(1);
+                if unchanged_run_len >= cfg.plateau_consecutive_frames {
+                    plateau_reached = true;
+                    break;
+                }
+            } else {
+                unchanged_run_len = 1;
+            }
+        }
+
+        // Step E: Final interruption gate before invoking OCR + pure strip stitching.
+        if let Some(state) = check_interrupted(input, signal) {
+            return Ok(QuestScanOutcome::Interrupted(state));
+        }
+
+        let quest_log = match stitcher.stitch_and_parse_frames(&frames, anchors) {
+            Ok(log) => log,
+            Err(err) => {
+                input.release_all_held();
+                return Err(QuestScanError::Vision(err));
+            }
+        };
+
+        Ok(QuestScanOutcome::Completed(QuestScanReport {
+            quest_log,
+            scroll_steps_executed,
+            reset_steps_executed,
+            frames_captured,
+            plateau_reached,
+            hit_max_scroll_steps: !plateau_reached && scroll_steps_executed >= effective_max_steps,
+            hover_cursor_norm,
+        }))
     }
+}
+
+fn check_interrupted<I: InputDriver, C: Clock>(
+    input: &mut SafeInputController<I, C>,
+    signal: &RunSignal,
+) -> Option<SignalState> {
+    let state = signal.interrupted_state()?;
+    input.release_all_held();
+    Some(state)
+}
+
+fn capture_and_validate<I: InputDriver, C: Clock, S: ScreenCapture>(
+    input: &mut SafeInputController<I, C>,
+    capture: &S,
+    window: WindowId,
+) -> Result<FrameBuffer, QuestScanError> {
+    let frame = match capture.capture_client_frame(window) {
+        Ok(frame) => frame,
+        Err(err) => {
+            input.release_all_held();
+            return Err(QuestScanError::Capture(err));
+        }
+    };
+    if let Err(err) = validate_frame_buffer(&frame) {
+        input.release_all_held();
+        return Err(QuestScanError::Vision(err));
+    }
+    Ok(frame)
 }
 
 #[cfg(test)]
