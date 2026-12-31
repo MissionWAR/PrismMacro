@@ -33,7 +33,7 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Running `cargo test` executes offline unit tests, state-machine transitions, and a 12-hour `VirtualClock` dry-run soak test through `SafeInputController` with zero stuck keys across normal stops, pauses, and simulated panics
   3. Running the frontend test suite renders desktop shell views and verifies typed IPC commands and event streams headlessly via `mockIPC` without launching the native backend or Roblox
   4. The `GatherStrategy` plugin trait boundary compiles cleanly with zero ML/AI runtime allocations or binaries in v1 lightweight mode
-**Plans:** 8/10 plans executed
+**Plans:** 9/10 plans executed
 
 Plans:
 **Wave 1**
@@ -55,7 +55,7 @@ Plans:
 - [x] 01-08-PLAN.md — Build `prism-sim-harness` fault-injecting `VirtualClock`, `RecordingInputDriver`, `prism-sim` CLI, `insta` golden trace snapshots & seeded 12-hour chaos soak test
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 01-09-PLAN.md — Wire Tauri v2 desktop composition root (`src-tauri/`, `com.prismmacro.app`, `--dry-run`, `<= 10 Hz` `prism://snapshot` & `prism://log`, `Result<T, IpcError>` commands)
+- [x] 01-09-PLAN.md — Wire Tauri v2 desktop composition root (`src-tauri/`, `com.prismmacro.app`, `--dry-run`, `<= 10 Hz` `prism://snapshot` & `prism://log`, `Result<T, IpcError>` commands)
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 01-10-PLAN.md — Implement Layer 1 `cargo_metadata`/source safety boundary suite (`safety_boundaries.rs`) & dual-OS GitHub Actions CI (`.github/workflows/ci.yml`) with full-workspace verification
@@ -157,7 +157,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 8/10 | In Progress | - |
+| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 9/10 | In Progress | - |
 | 2. DPI-Aware Vision Pipeline, HUD Detectors & Offline Quest OCR | 0/TBD | Not started | - |
 | 3. Hive Claiming, 17-Field Navigation & Movespeed/Haste Engine | 0/TBD | Not started | - |
 | 4. Gathering Patterns, Drift Compensation & Hive Conversion Loop | 0/TBD | Not started | - |
