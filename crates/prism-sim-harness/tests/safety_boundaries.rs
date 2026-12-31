@@ -115,7 +115,18 @@ const TAURI_HOST_FORBIDDEN_TOKENS: &[&str] = &["windows::", "windows_sys::", "wi
 
 const SELF_TEST_REL_PATH: &str = "crates/prism-sim-harness/tests/safety_boundaries.rs";
 
-const DENY_WRAPPER_CRATES: &[&str] = &["windows", "xcap", "windows-capture"];
+const DENY_STRICT_WRAPPER_CRATES: &[&str] = &["xcap", "windows-capture"];
+
+const DENY_WINDOWS_ALLOWED_WRAPPERS: &[&str] = &[
+    WIN32_ISOLATED_CRATE,
+    "tao",
+    "tauri",
+    "tauri-runtime",
+    "tauri-runtime-wry",
+    "webview2-com",
+    "webview2-com-sys",
+    "wry",
+];
 
 const DENY_REQUIRED_BANNED_CRATES: &[&str] = &[
     "rdev",
@@ -478,6 +489,40 @@ fn has_exact_kv(lines: &[String], key: &str, value: &str) -> bool {
     lines.iter().any(|line| compact_ws(line) == expected)
 }
 
+fn extract_deny_wrappers(bans_lines: &[String], target_crate: &str) -> Option<Vec<String>> {
+    let joined = compact_ws(&bans_lines.join(""));
+    let crate_needle = format!("crate=\"{target_crate}\"");
+    let mut search_from = 0;
+
+    while let Some(rel_start) = joined[search_from..].find('{') {
+        let start = search_from + rel_start;
+        let Some(rel_end) = joined[start..].find('}') else {
+            break;
+        };
+        let end = start + rel_end;
+        let entry = &joined[start + 1..end];
+        if entry.contains(&crate_needle) {
+            let wrappers_key = "wrappers=[";
+            let w_start = entry.find(wrappers_key)? + wrappers_key.len();
+            let w_end = w_start + entry[w_start..].find(']')?;
+            let list_body = &entry[w_start..w_end];
+            let mut wrappers = Vec::new();
+            for item in list_body.split(',') {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let unquoted = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+                wrappers.push(unquoted.to_string());
+            }
+            return Some(wrappers);
+        }
+        search_from = end + 1;
+    }
+
+    None
+}
+
 fn evaluate_guardrail_configs(
     cargo_toml: &str,
     clippy_toml: &str,
@@ -567,13 +612,53 @@ fn evaluate_guardrail_configs(
         });
     }
 
-    let expected_wrapper_fragment = format!("wrappers=[\"{WIN32_ISOLATED_CRATE}\"]");
-    for wrapped_crate in DENY_WRAPPER_CRATES {
-        let crate_fragment = format!("crate=\"{wrapped_crate}\"");
-        let matched = bans_lines.iter().any(|line| {
-            let compact = compact_ws(line);
-            compact.contains(&crate_fragment) && compact.contains(&expected_wrapper_fragment)
-        });
+    match extract_deny_wrappers(bans_lines, "windows") {
+        Some(wrappers) => {
+            let allowed: BTreeSet<&str> = DENY_WINDOWS_ALLOWED_WRAPPERS.iter().copied().collect();
+            let has_win32_crate = wrappers.iter().any(|w| w == WIN32_ISOLATED_CRATE);
+            let unauthorized: Vec<String> = wrappers
+                .iter()
+                .filter(|w| !allowed.contains(w.as_str()))
+                .cloned()
+                .collect();
+            let forbidden_workspace_members: Vec<String> = wrappers
+                .iter()
+                .filter(|w| {
+                    w.as_str() != WIN32_ISOLATED_CRATE
+                        && EXPECTED_WORKSPACE_MEMBERS.contains(&w.as_str())
+                })
+                .cloned()
+                .collect();
+
+            if !has_win32_crate
+                || !unauthorized.is_empty()
+                || !forbidden_workspace_members.is_empty()
+            {
+                violations.push(BoundaryViolation {
+                    scope: "layer3-deny-wrappers",
+                    crate_name: "deny.toml".to_string(),
+                    offender: format!("windows wrappers = {wrappers:?}"),
+                    detail: format!(
+                        "deny.toml must keep `{WIN32_ISOLATED_CRATE}` as the sole workspace member in `windows` wrappers and allow only Tauri v2 internal Windows crates (unauthorized: {unauthorized:?}, forbidden workspace members: {forbidden_workspace_members:?}) (D-08)"
+                    ),
+                });
+            }
+        }
+        None => {
+            violations.push(BoundaryViolation {
+                scope: "layer3-deny-wrappers",
+                crate_name: "deny.toml".to_string(),
+                offender: "{ crate = \"windows\", wrappers = [...] }".to_string(),
+                detail: format!(
+                    "deny.toml must restrict `windows` via an explicit wrappers list containing `{WIN32_ISOLATED_CRATE}` (D-08)"
+                ),
+            });
+        }
+    }
+
+    for wrapped_crate in DENY_STRICT_WRAPPER_CRATES {
+        let matched = extract_deny_wrappers(bans_lines, wrapped_crate)
+            .is_some_and(|wrappers| wrappers.len() == 1 && wrappers[0] == WIN32_ISOLATED_CRATE);
         if !matched {
             violations.push(BoundaryViolation {
                 scope: "layer3-deny-wrappers",
@@ -664,7 +749,7 @@ deny = [
     { crate = "opencv", reason = "cv" },
     { crate = "candle-core", reason = "ml" },
     { crate = "tch", reason = "ml" },
-    { crate = "windows", wrappers = ["prism-platform-win32"] },
+    { crate = "windows", wrappers = ["prism-platform-win32", "tao", "tauri", "tauri-runtime", "tauri-runtime-wry", "webview2-com", "webview2-com-sys", "wry"] },
     { crate = "xcap", wrappers = ["prism-platform-win32"] },
     { crate = "windows-capture", wrappers = ["prism-platform-win32"] },
 ]
@@ -858,13 +943,22 @@ fn negative_rejects_forbidden_source_tokens_and_weakened_guardrail_configs() {
         "missing std::thread::sleep disallow entry must be rejected"
     );
 
-    let weakened_wrapper = deny_ok.replace(
+    let weakened_windows_wrapper = deny_ok.replace(
+        "\"prism-platform-win32\", \"tao\"",
+        "\"prism-platform-win32\", \"prism-core\", \"tao\"",
+    );
+    assert!(
+        !evaluate_guardrail_configs(cargo_ok, clippy_ok, &weakened_windows_wrapper).is_empty(),
+        "adding another workspace crate to windows wrappers in deny.toml must be rejected"
+    );
+
+    let weakened_capture_wrapper = deny_ok.replace(
         "wrappers = [\"prism-platform-win32\"]",
         "wrappers = [\"prism-platform-win32\", \"prism-core\"]",
     );
     assert!(
-        !evaluate_guardrail_configs(cargo_ok, clippy_ok, &weakened_wrapper).is_empty(),
-        "expanded wrappers list in deny.toml must be rejected"
+        !evaluate_guardrail_configs(cargo_ok, clippy_ok, &weakened_capture_wrapper).is_empty(),
+        "expanded capture wrappers list in deny.toml must be rejected"
     );
 
     let missing_wildcards = deny_ok.replace("wildcards = \"deny\"", "wildcards = \"allow\"");
