@@ -214,6 +214,23 @@ impl RunSignal {
         self.set_state(SignalState::Paused);
     }
 
+    /// Atomically transitions `SignalState::Running -> SignalState::Paused` under the signal lock,
+    /// waking waiters and returning `true`.
+    ///
+    /// Returns `false` without modifying state if the signal is already `Paused`, `Stopped`, or
+    /// `FocusLost`, ensuring a concurrent pause can never overwrite `SignalState::Stopped`.
+    pub fn request_pause_if_running(&self) -> bool {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if SignalState::from_u8(self.state.load(Ordering::Acquire)) == SignalState::Running {
+            self.state
+                .store(SignalState::Paused as u8, Ordering::Release);
+            self.cvar.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Transitions the signal to `SignalState::Stopped` and wakes waiters immediately.
     pub fn request_stop(&self) {
         self.set_state(SignalState::Stopped);
@@ -409,6 +426,30 @@ mod tests {
             signal.wait_timeout(Duration::from_millis(50)),
             WaitOutcome::Stopped
         );
+    }
+
+    #[test]
+    fn run_signal_request_pause_if_running_never_overwrites_stopped_or_non_running() {
+        let signal = RunSignal::new();
+        assert_eq!(signal.state(), SignalState::Running);
+
+        // Running -> Paused succeeds
+        assert!(signal.request_pause_if_running());
+        assert_eq!(signal.state(), SignalState::Paused);
+
+        // Paused -> Paused is a no-op returning false
+        assert!(!signal.request_pause_if_running());
+        assert_eq!(signal.state(), SignalState::Paused);
+
+        // Stopped must NEVER be overwritten by Paused
+        signal.request_stop();
+        assert!(!signal.request_pause_if_running());
+        assert_eq!(signal.state(), SignalState::Stopped);
+
+        // FocusLost is not Running and returns false without overwriting
+        signal.notify_focus_lost();
+        assert!(!signal.request_pause_if_running());
+        assert_eq!(signal.state(), SignalState::FocusLost);
     }
 
     #[test]

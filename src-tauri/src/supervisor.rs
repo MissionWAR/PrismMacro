@@ -434,8 +434,9 @@ impl MacroSupervisor {
             ));
         }
 
-        // Interrupt any active wait before taking the state mutex.
-        self.shared.signal.request_pause();
+        // Atomically interrupt Running -> Paused before taking the state mutex without
+        // ever overwriting a concurrent SignalState::Stopped transition.
+        let _ = self.shared.signal.request_pause_if_running();
         self.shared.wakeup.notify_all();
 
         let snapshot = {
@@ -448,7 +449,6 @@ impl MacroSupervisor {
                     guard.engine.snapshot()
                 }
                 LifecycleState::Idle | LifecycleState::Starting | LifecycleState::Stopping => {
-                    self.shared.signal.request_stop();
                     return Err(IpcError::new(
                         IpcErrorCode::InvalidState,
                         "Cannot pause macro because it is no longer running.",
