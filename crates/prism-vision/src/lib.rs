@@ -1,11 +1,13 @@
 //! Pure OS-agnostic perception types, frame validation, and vision pipeline traits.
 
 pub mod color;
+pub mod detectors;
 pub mod ocr;
 pub mod profile;
 pub mod viewport;
 
 pub use color::Hsv;
+pub use detectors::AnchorDetectionResult;
 pub use ocr::{
     NormalizedObjective, OcrModelPaths, OcrsRecognizer, PreprocessConfig, ProgressCounts,
     QuestBearId, QuestDictionary, RecognizedLine, StubTextRecognizer, TextRecognizer, V1Bear,
