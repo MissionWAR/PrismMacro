@@ -77,8 +77,20 @@ function appendLogEntry(logs: LogEvent[], event: LogEvent): LogEvent[] {
 
 export const useMacroStore = create<MacroStore>()((set, get) => {
   let inFlightCommands = 0;
+  let stateGeneration = 0;
 
-  function applyHydrationResult(result: IpcResult<EngineSnapshot>): boolean {
+  function applyHydrationResult(
+    result: IpcResult<EngineSnapshot>,
+    requestGeneration: number,
+  ): boolean {
+    if (requestGeneration !== stateGeneration) {
+      if (!get().hydrated) {
+        set({ hydrated: true });
+      }
+      return result.ok;
+    }
+
+    stateGeneration += 1;
     if (result.ok) {
       set({
         snapshot: result.data,
@@ -102,11 +114,18 @@ export const useMacroStore = create<MacroStore>()((set, get) => {
       return false;
     }
 
+    stateGeneration += 1;
+    const commandGeneration = stateGeneration;
     inFlightCommands += 1;
     set({ pendingCommand: true });
 
     try {
       const result = await dispatch();
+      if (commandGeneration !== stateGeneration) {
+        // Superseded by a newer command or live prism://snapshot event.
+        return result.ok;
+      }
+
       if (result.ok) {
         set({
           snapshot: result.data,
@@ -131,6 +150,7 @@ export const useMacroStore = create<MacroStore>()((set, get) => {
     },
 
     applySnapshot: (snapshot) => {
+      stateGeneration += 1;
       set({ snapshot, hydrated: true });
     },
 
@@ -154,12 +174,14 @@ export const useMacroStore = create<MacroStore>()((set, get) => {
 
     resetStore: () => {
       inFlightCommands = 0;
+      stateGeneration = 0;
       set(createInitialState());
     },
 
     hydrate: async () => {
+      const requestGeneration = stateGeneration;
       const result = await getSnapshot();
-      return applyHydrationResult(result);
+      return applyHydrationResult(result, requestGeneration);
     },
 
     start: () => runTransportCommand(startMacro, false),
@@ -207,9 +229,10 @@ export const useMacroStore = create<MacroStore>()((set, get) => {
         }),
       );
 
+      const hydrationGeneration = stateGeneration;
       void getSnapshot().then((result) => {
         if (!disposed) {
-          applyHydrationResult(result);
+          applyHydrationResult(result, hydrationGeneration);
         }
       });
 

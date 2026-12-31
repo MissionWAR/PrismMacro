@@ -1,6 +1,7 @@
 //! Background macro supervision, `<= 10 Hz` snapshot throttling, `--dry-run` / `Win32AdapterStub`
 //! engine orchestration, and `ConfigStore` profile CRUD (`D-09`, `D-13`, `D-14`, `D-15`).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -172,6 +173,11 @@ impl SupervisorEngine {
     }
 }
 
+struct TelemetryBatch {
+    logs: Vec<LogEvent>,
+    snapshot: Option<EngineSnapshot>,
+}
+
 struct SupervisorState {
     engine: SupervisorEngine,
     config_store: ConfigStore,
@@ -180,11 +186,45 @@ struct SupervisorState {
 
 struct SupervisorShared {
     state: Mutex<SupervisorState>,
+    telemetry_queue: Mutex<VecDeque<TelemetryBatch>>,
+    telemetry_drain_lock: Mutex<()>,
     wakeup: Condvar,
     shutdown: AtomicBool,
     is_running: AtomicBool,
     signal: Arc<RunSignal>,
     sink: Arc<dyn TelemetrySink>,
+}
+
+impl SupervisorShared {
+    /// Enqueues a telemetry batch while the caller holds `self.state` so delivery order
+    /// strictly matches the state mutation order across worker and command threads.
+    fn enqueue_telemetry(&self, logs: Vec<LogEvent>, snapshot: Option<EngineSnapshot>) {
+        if logs.is_empty() && snapshot.is_none() {
+            return;
+        }
+        let mut queue = lock_unpoisoned(&self.telemetry_queue);
+        queue.push_back(TelemetryBatch { logs, snapshot });
+    }
+
+    /// Drains queued telemetry batches in strict FIFO order without holding `self.state`.
+    fn drain_telemetry(&self) {
+        let _drain_guard = lock_unpoisoned(&self.telemetry_drain_lock);
+        loop {
+            let next_batch = {
+                let mut queue = lock_unpoisoned(&self.telemetry_queue);
+                queue.pop_front()
+            };
+            let Some(batch) = next_batch else {
+                break;
+            };
+            for log in &batch.logs {
+                self.sink.emit_log(log);
+            }
+            if let Some(snapshot) = &batch.snapshot {
+                self.sink.emit_snapshot(snapshot);
+            }
+        }
+    }
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -217,14 +257,15 @@ fn worker_loop(shared: Arc<SupervisorShared>) {
             }
         }
 
-        // Execute one engine tick under lock, then drop lock before emitting telemetry.
-        let mut emit_snapshot: Option<EngineSnapshot> = None;
-        let mut emit_logs: Vec<LogEvent> = Vec::new();
+        // Execute one engine tick under lock, enqueue telemetry while holding state to preserve
+        // strict FIFO ordering, then drop lock before draining telemetry to subscribers.
         {
             let mut guard = lock_unpoisoned(&shared.state);
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
+            let mut emit_snapshot: Option<EngineSnapshot> = None;
+            let mut emit_logs: Vec<LogEvent> = Vec::new();
             if guard.engine.lifecycle() == LifecycleState::Running {
                 let tick_result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| guard.engine.tick()));
@@ -274,14 +315,10 @@ fn worker_loop(shared: Arc<SupervisorShared>) {
                     }
                 }
             }
+            shared.enqueue_telemetry(emit_logs, emit_snapshot);
         }
 
-        for log in &emit_logs {
-            shared.sink.emit_log(log);
-        }
-        if let Some(snapshot) = &emit_snapshot {
-            shared.sink.emit_snapshot(snapshot);
-        }
+        shared.drain_telemetry();
 
         // Pace the next tick using Condvar::wait_timeout (zero std::thread::sleep) so Stop,
         // Pause, and Drop wake immediately. Keep pacing during FocusLost when
@@ -326,6 +363,8 @@ impl MacroSupervisor {
                 config_store,
                 throttle: SnapshotThrottle::new(SNAPSHOT_MIN_INTERVAL_MS),
             }),
+            telemetry_queue: Mutex::new(VecDeque::new()),
+            telemetry_drain_lock: Mutex::new(()),
             wakeup: Condvar::new(),
             shutdown: AtomicBool::new(false),
             is_running: AtomicBool::new(false),
@@ -364,17 +403,20 @@ impl MacroSupervisor {
             let snapshot = guard.engine.apply_command(MacroCommand::Start)?;
             self.shared.is_running.store(true, Ordering::Release);
             guard.throttle.force_emit_at(&snapshot, Instant::now());
+            self.shared.enqueue_telemetry(
+                vec![LogEvent::new(
+                    snapshot.virtual_ms,
+                    LogLevel::Info,
+                    LOG_TARGET_SUPERVISOR,
+                    "Macro started.",
+                )],
+                Some(snapshot.clone()),
+            );
             self.shared.wakeup.notify_all();
             snapshot
         };
 
-        self.shared.sink.emit_snapshot(&snapshot);
-        self.shared.sink.emit_log(&LogEvent::new(
-            snapshot.virtual_ms,
-            LogLevel::Info,
-            LOG_TARGET_SUPERVISOR,
-            "Macro started.",
-        ));
+        self.shared.drain_telemetry();
         Ok(snapshot)
     }
 
@@ -415,16 +457,19 @@ impl MacroSupervisor {
             };
             self.shared.is_running.store(false, Ordering::Release);
             guard.throttle.force_emit_at(&snapshot, Instant::now());
+            self.shared.enqueue_telemetry(
+                vec![LogEvent::new(
+                    snapshot.virtual_ms,
+                    LogLevel::Info,
+                    LOG_TARGET_SUPERVISOR,
+                    "Macro paused.",
+                )],
+                Some(snapshot.clone()),
+            );
             snapshot
         };
 
-        self.shared.sink.emit_snapshot(&snapshot);
-        self.shared.sink.emit_log(&LogEvent::new(
-            snapshot.virtual_ms,
-            LogLevel::Info,
-            LOG_TARGET_SUPERVISOR,
-            "Macro paused.",
-        ));
+        self.shared.drain_telemetry();
         Ok(snapshot)
     }
 
@@ -435,17 +480,20 @@ impl MacroSupervisor {
             let snapshot = guard.engine.apply_command(MacroCommand::Resume)?;
             self.shared.is_running.store(true, Ordering::Release);
             guard.throttle.force_emit_at(&snapshot, Instant::now());
+            self.shared.enqueue_telemetry(
+                vec![LogEvent::new(
+                    snapshot.virtual_ms,
+                    LogLevel::Info,
+                    LOG_TARGET_SUPERVISOR,
+                    "Macro resumed.",
+                )],
+                Some(snapshot.clone()),
+            );
             self.shared.wakeup.notify_all();
             snapshot
         };
 
-        self.shared.sink.emit_snapshot(&snapshot);
-        self.shared.sink.emit_log(&LogEvent::new(
-            snapshot.virtual_ms,
-            LogLevel::Info,
-            LOG_TARGET_SUPERVISOR,
-            "Macro resumed.",
-        ));
+        self.shared.drain_telemetry();
         Ok(snapshot)
     }
 
@@ -460,16 +508,19 @@ impl MacroSupervisor {
             let snapshot = guard.engine.apply_command(MacroCommand::Stop)?;
             self.shared.is_running.store(false, Ordering::Release);
             guard.throttle.force_emit_at(&snapshot, Instant::now());
+            self.shared.enqueue_telemetry(
+                vec![LogEvent::new(
+                    snapshot.virtual_ms,
+                    LogLevel::Info,
+                    LOG_TARGET_SUPERVISOR,
+                    "Macro stopped.",
+                )],
+                Some(snapshot.clone()),
+            );
             snapshot
         };
 
-        self.shared.sink.emit_snapshot(&snapshot);
-        self.shared.sink.emit_log(&LogEvent::new(
-            snapshot.virtual_ms,
-            LogLevel::Info,
-            LOG_TARGET_SUPERVISOR,
-            "Macro stopped.",
-        ));
+        self.shared.drain_telemetry();
         Ok(snapshot)
     }
 
@@ -481,23 +532,26 @@ impl MacroSupervisor {
 
     /// Loads a validated profile from [`ConfigStore`], applies it to the engine, and emits a snapshot.
     pub fn load_profile(&self, name: &str) -> Result<AppConfig, IpcError> {
-        let (config, snapshot) = {
+        let config = {
             let mut guard = lock_unpoisoned(&self.shared.state);
             let config = guard.config_store.load_profile(name)?;
             let snapshot = guard
                 .engine
                 .apply_command(MacroCommand::UpdateConfig(config.clone()))?;
             guard.throttle.force_emit_at(&snapshot, Instant::now());
-            (config, snapshot)
+            self.shared.enqueue_telemetry(
+                vec![LogEvent::new(
+                    snapshot.virtual_ms,
+                    LogLevel::Info,
+                    LOG_TARGET_SUPERVISOR,
+                    format!("Loaded profile '{}'.", config.profile_name),
+                )],
+                Some(snapshot),
+            );
+            config
         };
 
-        self.shared.sink.emit_snapshot(&snapshot);
-        self.shared.sink.emit_log(&LogEvent::new(
-            snapshot.virtual_ms,
-            LogLevel::Info,
-            LOG_TARGET_SUPERVISOR,
-            format!("Loaded profile '{}'.", config.profile_name),
-        ));
+        self.shared.drain_telemetry();
         Ok(config)
     }
 
@@ -946,5 +1000,34 @@ mod tests {
 
         let stopped = supervisor.stop_macro().unwrap();
         assert_eq!(stopped.lifecycle, LifecycleState::Idle);
+    }
+
+    #[test]
+    fn supervisor_serializes_telemetry_so_stop_idle_snapshot_is_never_overtaken_by_worker() {
+        let temp = TempDir::new().unwrap();
+        let store = ConfigStore::with_dir(temp.path().to_path_buf());
+        let sink = RecordingTelemetrySink::new();
+        let supervisor = MacroSupervisor::new(RunMode::DryRun, store, sink.clone()).unwrap();
+
+        for _ in 0..10 {
+            supervisor.start_macro().unwrap();
+            let _ = sink.wait_until(Duration::from_millis(25), |rec| {
+                rec.snapshots
+                    .last()
+                    .is_some_and(|(_, s)| s.lifecycle == LifecycleState::Running)
+            });
+            let stopped = supervisor.stop_macro().unwrap();
+            assert_eq!(stopped.lifecycle, LifecycleState::Idle);
+
+            // Because stop_macro drains the serialized telemetry queue before returning,
+            // the very last emitted snapshot must already be Idle (never overtaken by a stale Running tick).
+            let snapshots = sink.snapshots();
+            let last_lifecycle = snapshots.last().map(|(_, s)| s.lifecycle);
+            assert_eq!(
+                last_lifecycle,
+                Some(LifecycleState::Idle),
+                "final emitted snapshot after stop_macro() must always be Idle"
+            );
+        }
     }
 }

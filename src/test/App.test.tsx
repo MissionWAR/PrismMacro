@@ -845,4 +845,83 @@ describe("Prism Macro desktop shell", () => {
       );
     }
   });
+
+  it("prevents stale command responses and late hydration from stomping newer snapshot state", async () => {
+    const initialSnapshot = createDeferred<EngineSnapshot>();
+    const pauseDeferred = createDeferred<EngineSnapshot>();
+    const stopDeferred = createDeferred<EngineSnapshot>();
+
+    mockIPC(
+      (cmd) => {
+        switch (cmd) {
+          case "get_snapshot":
+            return initialSnapshot.promise;
+          case "pause_macro":
+            return pauseDeferred.promise;
+          case "stop_macro":
+            return stopDeferred.promise;
+          default:
+            return makeSnapshot();
+        }
+      },
+      { shouldMockEvents: true },
+    );
+
+    const disconnect = useMacroStore.getState().connectBackend();
+    try {
+      // Wait a microtask for event listeners to attach before emitting live snapshot.
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Live Running snapshot arrives BEFORE initial get_snapshot hydration resolves.
+      await act(async () => {
+        await emit(
+          EVENT_SNAPSHOT,
+          makeSnapshot({
+            lifecycle: "Running",
+            phase: "Gathering",
+            tickCount: 3,
+            virtualMs: 600,
+          }),
+        );
+      });
+      expect(useMacroStore.getState().snapshot?.lifecycle).toBe("Running");
+      expect(useMacroStore.getState().snapshot?.tickCount).toBe(3);
+
+      // Late get_snapshot resolves with stale Idle — must NOT stomp Running.
+      await act(async () => {
+        initialSnapshot.resolve(
+          makeSnapshot({ lifecycle: "Idle", phase: "Idle", tickCount: 0 }),
+        );
+        await initialSnapshot.promise;
+      });
+      expect(useMacroStore.getState().snapshot?.lifecycle).toBe("Running");
+      expect(useMacroStore.getState().snapshot?.tickCount).toBe(3);
+
+      // Dispatch pause(), then emergency stop() concurrently; stop resolves first with Idle.
+      const pausePromise = useMacroStore.getState().pause();
+      const stopPromise = useMacroStore.getState().stop();
+
+      await act(async () => {
+        stopDeferred.resolve(
+          makeSnapshot({ lifecycle: "Idle", phase: "Idle", tickCount: 3 }),
+        );
+        await stopPromise;
+      });
+      expect(useMacroStore.getState().snapshot?.lifecycle).toBe("Idle");
+
+      // Superseded pause() resolves late with Paused — must NOT stomp Idle.
+      await act(async () => {
+        pauseDeferred.resolve(
+          makeSnapshot({ lifecycle: "Paused", phase: "Gathering", tickCount: 3 }),
+        );
+        await pausePromise;
+      });
+      expect(useMacroStore.getState().snapshot?.lifecycle).toBe("Idle");
+      expect(useMacroStore.getState().pendingCommand).toBe(false);
+    } finally {
+      disconnect();
+    }
+  });
 });
