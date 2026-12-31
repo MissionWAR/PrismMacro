@@ -27,6 +27,12 @@
   },
   "bundle": {
     "active": false,
+    "resources": {
+      "../data/models/text-detection.rten": "models/text-detection.rten",
+      "../data/models/text-recognition.rten": "models/text-recognition.rten",
+      "../data/vision/default_profile.toml": "vision/default_profile.toml",
+      "../data/dictionaries/bss_quests.toml": "dictionaries/bss_quests.toml"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
