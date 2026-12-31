@@ -1,5 +1,7 @@
 //! Tauri v2 desktop composition root for Prism Macro (`com.prismmacro.app`).
 
+pub mod supervisor;
+
 use prism_protocol::{DEFAULT_PROFILE_NAME, EngineSnapshot, IpcError, RunMode};
 use tauri::Manager;
 
