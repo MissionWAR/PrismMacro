@@ -38,6 +38,7 @@ const PURE_CRATES: &[&str] = &[
 ];
 
 const WIN32_ISOLATED_CRATE: &str = "prism-platform-win32";
+const OCR_ISOLATED_CRATE: &str = "prism-vision";
 
 const DIRECT_WIN32_BANNED: &[&str] = &[
     "windows",
@@ -113,9 +114,15 @@ const PURE_CRATE_FORBIDDEN_TOKENS: &[&str] = &["windows::", "windows_sys::", "wi
 
 const TAURI_HOST_FORBIDDEN_TOKENS: &[&str] = &["windows::", "windows_sys::", "winapi::"];
 
+const OCR_ONLY_FORBIDDEN_TOKENS: &[&str] = &["ocrs::", "rten::"];
+
 const SELF_TEST_REL_PATH: &str = "crates/prism-sim-harness/tests/safety_boundaries.rs";
 
 const DENY_STRICT_WRAPPER_CRATES: &[&str] = &["xcap", "windows-capture"];
+
+const DENY_OCRS_ALLOWED_WRAPPERS: &[&str] = &[OCR_ISOLATED_CRATE];
+
+const DENY_RTEN_ALLOWED_WRAPPERS: &[&str] = &[OCR_ISOLATED_CRATE, "ocrs"];
 
 const DENY_WINDOWS_ALLOWED_WRAPPERS: &[&str] = &[
     WIN32_ISOLATED_CRATE,
@@ -342,6 +349,52 @@ fn evaluate_dependency_boundaries(graph: &WorkspaceDepGraph) -> Vec<BoundaryViol
         }
     }
 
+    // Scope 4: strict incoming-edge isolation for pure-Rust OCR crates (`ocrs` -> prism-vision only,
+    // `rten` -> prism-vision or ocrs only), matching cargo-deny `wrappers` semantics (D-08, T-02-04).
+    let mut all_sources: BTreeSet<&str> = BTreeSet::new();
+    for src in graph.direct_deps.keys() {
+        all_sources.insert(src.as_str());
+    }
+    for src in graph.resolved_edges.keys() {
+        all_sources.insert(src.as_str());
+    }
+
+    for from_crate in all_sources {
+        let mut outgoing: BTreeSet<&str> = BTreeSet::new();
+        if let Some(direct) = graph.direct_deps.get(from_crate) {
+            for dep in direct {
+                outgoing.insert(dep.as_str());
+            }
+        }
+        if let Some(edges) = graph.resolved_edges.get(from_crate) {
+            for dep in edges {
+                outgoing.insert(dep.as_str());
+            }
+        }
+
+        if outgoing.contains("ocrs") && !DENY_OCRS_ALLOWED_WRAPPERS.contains(&from_crate) {
+            violations.push(BoundaryViolation {
+                scope: "ocr-crate-isolation",
+                crate_name: from_crate.to_string(),
+                offender: "ocrs".to_string(),
+                detail: format!(
+                    "only `{OCR_ISOLATED_CRATE}` may depend on `ocrs` (D-08, T-02-04)"
+                ),
+            });
+        }
+
+        if outgoing.contains("rten") && !DENY_RTEN_ALLOWED_WRAPPERS.contains(&from_crate) {
+            violations.push(BoundaryViolation {
+                scope: "ocr-crate-isolation",
+                crate_name: from_crate.to_string(),
+                offender: "rten".to_string(),
+                detail: format!(
+                    "only `{OCR_ISOLATED_CRATE}` and `ocrs` may depend on `rten` (D-08, T-02-04)"
+                ),
+            });
+        }
+    }
+
     violations
 }
 
@@ -402,6 +455,7 @@ fn scan_source_text(rel_path: &str, content: &str) -> Vec<BoundaryViolation> {
         .iter()
         .any(|crate_name| normalized.starts_with(&format!("crates/{crate_name}/")));
     let is_tauri_host = normalized.starts_with("src-tauri/");
+    let is_ocr_isolated = normalized.starts_with(&format!("crates/{OCR_ISOLATED_CRATE}/"));
 
     let mut violations = Vec::new();
 
@@ -440,6 +494,21 @@ fn scan_source_text(rel_path: &str, content: &str) -> Vec<BoundaryViolation> {
                         crate_name: format!("{normalized}:{line_no}"),
                         offender: (*token).to_string(),
                         detail: "src-tauri must delegate Win32 APIs through prism-platform-win32 rather than importing Win32 namespaces directly (D-08)".to_string(),
+                    });
+                }
+            }
+        }
+
+        if !is_ocr_isolated {
+            for token in OCR_ONLY_FORBIDDEN_TOKENS {
+                if contains_crate_namespace(line, token) {
+                    violations.push(BoundaryViolation {
+                        scope: "ocr-source-token",
+                        crate_name: format!("{normalized}:{line_no}"),
+                        offender: (*token).to_string(),
+                        detail: format!(
+                            "only `{OCR_ISOLATED_CRATE}` may reference `ocrs::` or `rten::` namespaces (D-08, T-02-04)"
+                        ),
                     });
                 }
             }
@@ -683,6 +752,29 @@ fn evaluate_guardrail_configs(
         }
     }
 
+    for (ocr_crate, expected_wrappers) in [
+        ("ocrs", DENY_OCRS_ALLOWED_WRAPPERS),
+        ("rten", DENY_RTEN_ALLOWED_WRAPPERS),
+    ] {
+        let expected_set: BTreeSet<&str> = expected_wrappers.iter().copied().collect();
+        let matched = extract_deny_wrappers(bans_lines, ocr_crate).is_some_and(|wrappers| {
+            let actual_set: BTreeSet<&str> = wrappers.iter().map(String::as_str).collect();
+            wrappers.len() == expected_set.len() && actual_set == expected_set
+        });
+        if !matched {
+            violations.push(BoundaryViolation {
+                scope: "layer3-deny-wrappers",
+                crate_name: "deny.toml".to_string(),
+                offender: format!(
+                    "{{ crate = \"{ocr_crate}\", wrappers = {expected_wrappers:?} }}"
+                ),
+                detail: format!(
+                    "deny.toml must restrict `{ocr_crate}` strictly to wrappers = {expected_wrappers:?} (D-08, T-02-04)"
+                ),
+            });
+        }
+    }
+
     for banned_crate in DENY_REQUIRED_BANNED_CRATES {
         let crate_fragment = format!("crate=\"{banned_crate}\"");
         let matched = bans_lines
@@ -723,6 +815,13 @@ fn baseline_clean_graph() -> WorkspaceDepGraph {
     }
     // Approved Win32 isolation: only prism-platform-win32 directly depends on `windows`.
     graph.add_direct_dep("prism-platform-win32", "windows");
+    // Approved pure-Rust OCR isolation: only prism-vision depends on `ocrs`, and only
+    // prism-vision/ocrs depend on `rten`.
+    graph.add_direct_dep("prism-vision", "ocrs");
+    graph.add_direct_dep("prism-vision", "rten");
+    graph.add_edge("ocrs", "rten");
+    // Realistic pure downstream usage of prism-vision.
+    graph.add_direct_dep("prism-core", "prism-vision");
     // Realistic Windows std-adjacent transitive dependency: prism-core -> tempfile -> windows-sys.
     graph.add_direct_dep("prism-core", "tempfile");
     graph.add_edge("tempfile", "windows-sys");
@@ -762,6 +861,8 @@ deny = [
     { crate = "windows", wrappers = ["prism-platform-win32", "tao", "tauri", "tauri-runtime", "tauri-runtime-wry", "webview2-com", "webview2-com-sys", "wry"] },
     { crate = "xcap", wrappers = ["prism-platform-win32"] },
     { crate = "windows-capture", wrappers = ["prism-platform-win32"] },
+    { crate = "ocrs", wrappers = ["prism-vision"] },
+    { crate = "rten", wrappers = ["prism-vision", "ocrs"] },
 ]
 
 [sources]
@@ -975,6 +1076,115 @@ fn negative_rejects_forbidden_source_tokens_and_weakened_guardrail_configs() {
     assert!(
         !evaluate_guardrail_configs(cargo_ok, clippy_ok, &missing_wildcards).is_empty(),
         "weakened wildcards setting in deny.toml must be rejected"
+    );
+}
+
+#[test]
+fn negative_rejects_ocrs_and_rten_outside_prism_vision() {
+    let clean = baseline_clean_graph();
+    assert!(
+        evaluate_dependency_boundaries(&clean).is_empty(),
+        "baseline graph with prism-vision->ocrs->rten and prism-core->prism-vision must pass cleanly"
+    );
+
+    for unauthorized in ["prism-core", "prism-app", "prism-platform-win32"] {
+        let mut graph = baseline_clean_graph();
+        graph.add_direct_dep(unauthorized, "ocrs");
+        let violations = evaluate_dependency_boundaries(&graph);
+        assert!(
+            violations.iter().any(|v| v.scope == "ocr-crate-isolation"
+                && v.crate_name == unauthorized
+                && v.offender == "ocrs"),
+            "expected `{unauthorized}` -> `ocrs` isolation violation, got: {violations:#?}"
+        );
+    }
+
+    for unauthorized in ["prism-core", "prism-app", "prism-platform-win32"] {
+        let mut graph = baseline_clean_graph();
+        graph.add_direct_dep(unauthorized, "rten");
+        let violations = evaluate_dependency_boundaries(&graph);
+        assert!(
+            violations.iter().any(|v| v.scope == "ocr-crate-isolation"
+                && v.crate_name == unauthorized
+                && v.offender == "rten"),
+            "expected `{unauthorized}` -> `rten` isolation violation, got: {violations:#?}"
+        );
+    }
+
+    // Source-token isolation: ocrs:: / rten:: forbidden outside crates/prism-vision/, allowed inside
+    for token in OCR_ONLY_FORBIDDEN_TOKENS {
+        let snippet = format!("use {token}Model;\n");
+        for path in [
+            "crates/prism-core/src/lib.rs",
+            "crates/prism-platform-win32/src/lib.rs",
+            "src-tauri/src/lib.rs",
+        ] {
+            let violations = scan_source_text(path, &snippet);
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.scope == "ocr-source-token" && v.offender == *token),
+                "expected `{token}` rejected in `{path}`, got: {violations:#?}"
+            );
+        }
+        assert!(
+            scan_source_text("crates/prism-vision/src/ocr/ocrs_recognizer.rs", &snippet).is_empty(),
+            "`{token}` must be permitted inside crates/prism-vision/"
+        );
+    }
+}
+
+#[test]
+fn negative_rejects_weakened_ocrs_rten_deny_wrappers() {
+    let (cargo_ok, clippy_ok, deny_ok) = valid_guardrail_fixtures();
+    assert!(
+        evaluate_guardrail_configs(cargo_ok, clippy_ok, deny_ok).is_empty(),
+        "valid guardrail fixture with ocrs/rten wrappers must pass cleanly"
+    );
+
+    // Order-independent rten wrapper list must pass
+    let reordered_rten = deny_ok.replace(
+        "wrappers = [\"prism-vision\", \"ocrs\"]",
+        "wrappers = [\"ocrs\", \"prism-vision\"]",
+    );
+    assert!(
+        evaluate_guardrail_configs(cargo_ok, clippy_ok, &reordered_rten).is_empty(),
+        "reordered rten wrappers [\"ocrs\", \"prism-vision\"] must be accepted"
+    );
+
+    // Missing ocrs or rten wrapper entry must fail
+    let missing_ocrs = deny_ok.replace("{ crate = \"ocrs\", wrappers = [\"prism-vision\"] },", "");
+    assert!(
+        !evaluate_guardrail_configs(cargo_ok, clippy_ok, &missing_ocrs).is_empty(),
+        "missing ocrs wrapper restriction in deny.toml must be rejected"
+    );
+
+    let missing_rten = deny_ok.replace(
+        "{ crate = \"rten\", wrappers = [\"prism-vision\", \"ocrs\"] },",
+        "",
+    );
+    assert!(
+        !evaluate_guardrail_configs(cargo_ok, clippy_ok, &missing_rten).is_empty(),
+        "missing rten wrapper restriction in deny.toml must be rejected"
+    );
+
+    // Expanding ocrs or rten wrapper lists with unauthorized workspace crates must fail
+    let expanded_ocrs = deny_ok.replace(
+        "{ crate = \"ocrs\", wrappers = [\"prism-vision\"] }",
+        "{ crate = \"ocrs\", wrappers = [\"prism-vision\", \"prism-core\"] }",
+    );
+    assert!(
+        !evaluate_guardrail_configs(cargo_ok, clippy_ok, &expanded_ocrs).is_empty(),
+        "expanding ocrs wrappers with prism-core must be rejected"
+    );
+
+    let expanded_rten = deny_ok.replace(
+        "{ crate = \"rten\", wrappers = [\"prism-vision\", \"ocrs\"] }",
+        "{ crate = \"rten\", wrappers = [\"prism-vision\", \"ocrs\", \"prism-app\"] }",
+    );
+    assert!(
+        !evaluate_guardrail_configs(cargo_ok, clippy_ok, &expanded_rten).is_empty(),
+        "expanding rten wrappers with prism-app must be rejected"
     );
 }
 
