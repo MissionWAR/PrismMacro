@@ -229,8 +229,7 @@ fn draw_death_cues(frame: &mut FrameBuffer, profile: &VisionProfile) {
     );
 }
 
-fn build_farming_frame(
-    profile: &VisionProfile,
+struct FarmingFrameSpec {
     width: u32,
     height: u32,
     dpi_scale: f32,
@@ -238,21 +237,23 @@ fn build_farming_frame(
     night: bool,
     haste_stacks: Option<u8>,
     dead: bool,
-) -> FrameBuffer {
+}
+
+fn build_farming_frame(profile: &VisionProfile, spec: &FarmingFrameSpec) -> FrameBuffer {
     let mapper = ViewportMapper::new(profile);
     let mut frame = make_solid_frame(
-        width,
-        height,
-        dpi_scale,
-        ts,
-        if night { NIGHT_SKY } else { DAY_SKY },
+        spec.width,
+        spec.height,
+        spec.dpi_scale,
+        spec.ts,
+        if spec.night { NIGHT_SKY } else { DAY_SKY },
     );
 
-    if dead {
+    if spec.dead {
         draw_death_cues(&mut frame, profile);
     }
 
-    let tb = mapper.resolve_proportional_roi(width, height, dpi_scale, RoiId::Topbar);
+    let tb = mapper.resolve_proportional_roi(spec.width, spec.height, spec.dpi_scale, RoiId::Topbar);
     draw_topbar(&mut frame, tb);
     let partial = HudAnchors {
         topbar: Some(tb),
@@ -261,8 +262,9 @@ fn build_farming_frame(
     let pb = mapper.resolve_roi(&frame, &partial, RoiId::PollenBar);
     draw_pollen_bar(&mut frame, pb, 58.0);
 
-    if let Some(stacks) = haste_stacks {
-        let strip = mapper.resolve_proportional_roi(width, height, dpi_scale, RoiId::BuffStrip);
+    if let Some(stacks) = spec.haste_stacks {
+        let strip =
+            mapper.resolve_proportional_roi(spec.width, spec.height, spec.dpi_scale, RoiId::BuffStrip);
         let slot_size = strip.height.clamp(16, strip.width);
         draw_haste_tile(
             &mut frame,
@@ -397,7 +399,18 @@ fn full_stateless_pipeline_enforces_modal_ocr_gating_extracts_all_signals_and_me
     let profile = pipeline.profile().clone();
 
     // 1. Normal farming frame -> 0 OCR calls
-    let normal = build_farming_frame(&profile, 1920, 1080, 1.0, 1_000, false, None, false);
+    let normal = build_farming_frame(
+        &profile,
+        &FarmingFrameSpec {
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.0,
+            ts: 1_000,
+            night: false,
+            haste_stacks: None,
+            dead: false,
+        },
+    );
     let facts_normal = pipeline.analyze(&normal).expect("normal frame");
     assert_eq!(facts_normal.haste_stacks, 0);
     assert!(!facts_normal.is_dead);
@@ -410,13 +423,15 @@ fn full_stateless_pipeline_enforces_modal_ocr_gating_extracts_all_signals_and_me
     for expected in [1u8, 3, 7, 10] {
         let haste_frame = build_farming_frame(
             &profile,
-            1920,
-            1080,
-            1.0,
-            2_000 + u64::from(expected),
-            expected % 2 == 1,
-            Some(expected),
-            false,
+            &FarmingFrameSpec {
+                width: 1920,
+                height: 1080,
+                dpi_scale: 1.0,
+                ts: 2_000 + u64::from(expected),
+                night: expected % 2 == 1,
+                haste_stacks: Some(expected),
+                dead: false,
+            },
         );
         let facts = pipeline.analyze(&haste_frame).expect("haste frame");
         assert_eq!(facts.haste_stacks, expected);
@@ -432,7 +447,18 @@ fn full_stateless_pipeline_enforces_modal_ocr_gating_extracts_all_signals_and_me
     }
 
     // 3. Character death frame -> is_dead = true, strictly 0 OCR calls
-    let death_frame = build_farming_frame(&profile, 1920, 1080, 1.0, 3_000, true, None, true);
+    let death_frame = build_farming_frame(
+        &profile,
+        &FarmingFrameSpec {
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.0,
+            ts: 3_000,
+            night: true,
+            haste_stacks: None,
+            dead: true,
+        },
+    );
     let facts_dead = pipeline.analyze(&death_frame).expect("death frame");
     assert!(facts_dead.is_dead);
     assert!(facts_dead.confidences.is_dead >= 0.75);
@@ -460,7 +486,18 @@ fn full_stateless_pipeline_enforces_modal_ocr_gating_extracts_all_signals_and_me
     assert_eq!(pipeline.recognizer().call_count(), 0);
 
     // 5. Non-modal 1080p hot-path latency across 20 iterations MUST stay strictly < 5.0 ms (D-07)
-    let haste_bench = build_farming_frame(&profile, 1920, 1080, 1.0, 4_000, false, Some(5), false);
+    let haste_bench = build_farming_frame(
+        &profile,
+        &FarmingFrameSpec {
+            width: 1920,
+            height: 1080,
+            dpi_scale: 1.0,
+            ts: 4_000,
+            night: false,
+            haste_stacks: Some(5),
+            dead: false,
+        },
+    );
     let _ = pipeline.analyze(&haste_bench).expect("warmup");
     let iterations = 20u32;
     let start = Instant::now();

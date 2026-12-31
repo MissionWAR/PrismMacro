@@ -94,37 +94,56 @@ impl<R: TextRecognizer> VisionPipeline for DefaultVisionPipeline<R> {
             hive::detect_hive_prompt(frame, &self.profile, &mapper, &anchor_res.anchors);
         let balloon_res =
             hive::detect_hive_balloon(frame, &self.profile, &mapper, &anchor_res.anchors);
+        let haste_res =
+            haste::detect_haste_stacks(frame, &self.profile, &mapper, &anchor_res.anchors);
+        let death_res =
+            death::detect_character_death(frame, &self.profile, &mapper, &anchor_res.anchors);
+        // Modal-gated disconnect detector: invokes TextRecognizer strictly once ONLY when the
+        // sub-1 ms centered charcoal modal geometry gate fires (D-06, D-07, PROHIB-02, T-02-14).
+        let disconnect_res = disconnect::detect_disconnect_modal(
+            frame,
+            &self.profile,
+            &mapper,
+            &anchor_res.anchors,
+            &self.recognizer,
+        )?;
 
         let mut confidences = SignalConfidences {
             hud_anchors: anchor_res.confidence,
             bag_fill: pollen_res.confidence,
             hive_prompt: prompt_res.confidence,
             hive_balloon: balloon_res.confidence,
-            haste_stacks: 0.0,
-            is_dead: 0.0,
-            disconnect: 0.0,
+            haste_stacks: haste_res.confidence,
+            is_dead: death_res.confidence,
+            disconnect: disconnect_res.confidence,
         }
         .clamped();
 
-        // Enforce anchor-loss confidence ceiling across all signals when primary anchors are
-        // absent or occluded (D-12).
+        // Enforce anchor-loss confidence ceiling across anchor-dependent HUD signals when primary
+        // anchors are absent or occluded (D-12). Disconnect modals intentionally dim the backdrop
+        // behind a centered dialog so their modal confidence is preserved when geometry fires.
         if !anchor_res.hud_anchors_detected {
             let ceiling = self.profile.anchor_loss_confidence_scale.clamp(0.0, 1.0);
             confidences.hud_anchors = confidences.hud_anchors.min(ceiling);
             confidences.bag_fill = confidences.bag_fill.min(ceiling);
             confidences.hive_prompt = confidences.hive_prompt.min(ceiling);
             confidences.hive_balloon = confidences.hive_balloon.min(ceiling);
+            confidences.haste_stacks = confidences.haste_stacks.min(ceiling);
+            confidences.is_dead = confidences.is_dead.min(ceiling);
+            if !disconnect_res.is_disconnected {
+                confidences.disconnect = confidences.disconnect.min(ceiling);
+            }
         }
 
         Ok(GameFacts {
             bag_fill_pct: pollen_res.bag_fill_pct,
             is_converting: false,
             hive_slot: None,
-            is_disconnected: false,
-            is_dead: false,
-            haste_stacks: 0,
+            is_disconnected: disconnect_res.is_disconnected,
+            is_dead: death_res.is_dead,
+            haste_stacks: haste_res.haste_stacks,
             frame_timestamp_ms: frame.captured_at_ms,
-            disconnect_reason: None,
+            disconnect_reason: disconnect_res.reason,
             hive_prompt: prompt_res.prompt,
             hive_balloon_present: balloon_res.present,
             hud_anchors_detected: anchor_res.hud_anchors_detected,
