@@ -1,8 +1,15 @@
 //! Offline OCR port abstraction, hardened `.rten` model loading, preprocessing, and BSS dictionary.
 
+pub mod dictionary;
 pub mod model_loader;
 pub mod ocrs_recognizer;
 
+pub use dictionary::{
+    BearMatch, DICTIONARY_SCHEMA_VERSION, DictionaryEntry, DictionaryMatch, FieldEntry,
+    FuzzyThresholds, MAX_DICTIONARY_TOML_BYTES, MAX_NUMERIC_TOKEN_CHARS, MobEntry,
+    NormalizedObjective, NumericSubstitutions, ProgressCounts, QuestBearId, QuestDictionary,
+    QuestKeywords, V1Bear,
+};
 pub use model_loader::{
     DETECTION_MODEL_FILENAME, DETECTION_MODEL_SHA256, LazyOcrEngine, MAX_MODEL_FILE_BYTES,
     OcrModelPaths, RECOGNITION_MODEL_FILENAME, RECOGNITION_MODEL_SHA256, load_verified_rten_model,

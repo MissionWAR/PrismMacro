@@ -7,8 +7,8 @@ pub mod viewport;
 
 pub use color::Hsv;
 pub use ocr::{
-    OcrModelPaths, OcrsRecognizer, PreprocessConfig, RecognizedLine, StubTextRecognizer,
-    TextRecognizer,
+    NormalizedObjective, OcrModelPaths, OcrsRecognizer, PreprocessConfig, ProgressCounts,
+    QuestBearId, QuestDictionary, RecognizedLine, StubTextRecognizer, TextRecognizer, V1Bear,
 };
 pub use profile::{
     AnchorKind, HueRange, MAX_VISION_TOML_BYTES, NormalizedRoi, RoiId,
