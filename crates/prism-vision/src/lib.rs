@@ -7,6 +7,7 @@ pub mod ocr;
 pub mod perturb;
 pub mod profile;
 pub mod quest_log;
+pub mod scrub;
 pub mod viewport;
 
 pub use color::Hsv;
@@ -20,6 +21,12 @@ pub use ocr::{
     NormalizedObjective, OcrModelPaths, OcrsRecognizer, PreprocessConfig, ProgressCounts,
     QuestBearId, QuestDictionary, RecognizedLine, StubTextRecognizer, TextRecognizer, V1Bear,
 };
+pub use perturb::{
+    BrightnessContrastParams, DEFAULT_PERTURB_SEED, JitterParams, MAX_JITTER_PX, NightTintParams,
+    OcclusionKind, PerturbationPresetConfig, PerturbationSpec, apply_brightness_contrast,
+    apply_hud_occlusion, apply_night_tint, apply_perturbation, apply_positional_jitter,
+    generate_seeded_perturbations,
+};
 pub use profile::{
     AnchorKind, HueRange, MAX_VISION_TOML_BYTES, NormalizedRoi, RoiId,
     VISION_PROFILE_SCHEMA_VERSION, VisionProfile,
@@ -30,6 +37,13 @@ pub use quest_log::{
     StitchResult, StitchedStripSegment, compute_row_signature, crop_quest_panel_excluding_scrollbar,
     find_vertical_seam_ncc, is_panel_crop_plateau, measure_visual_progress_bar, panel_crop_mad,
     stitch_panel_crops,
+};
+pub use scrub::{
+    DEFAULT_PII_MASK_BGRA, DEFAULT_PII_MASK_RGBA, DEFAULT_SCRUB_PADDING_PX,
+    MAX_SCRUB_IMAGE_DIMENSION, MAX_SCRUB_PNG_BYTES, ScrubConfig, ScrubError, ScrubReport,
+    reject_if_symlink_flag, resolve_pii_zones, scrub_frame_buffer, scrub_png_file,
+    scrub_rgba_image, validate_scrub_path, verify_frame_pii_zones_masked,
+    verify_rgba_pii_zones_masked,
 };
 pub use viewport::ViewportMapper;
 
