@@ -1,0 +1,220 @@
+# Prism Macro Declarative Vision Profile (D-09)
+# Normalized client-relative ROIs and HSV/luminance thresholds for Bee Swarm Simulator.
+schema_version = 1
+profile_id = "bss-default-v1"
+anchor_loss_confidence_scale = 0.6
+topbar_logical_height_px = 36.0
+
+[rois.topbar]
+anchor = "TopLeft"
+x_frac = 0.0
+y_frac = 0.0
+w_frac = 1.0
+h_frac = 0.033333
+dx_logical_px = 0.0
+dy_logical_px = 0.0
+min_width_px = 64
+min_height_px = 36
+scale_height_with_dpi = true
+
+[rois.pollen_bar]
+anchor = "TopCenter"
+x_frac = 0.5
+y_frac = 0.042
+w_frac = 0.24
+h_frac = 0.034
+dx_logical_px = 0.0
+dy_logical_px = 6.0
+min_width_px = 180
+min_height_px = 24
+scale_height_with_dpi = true
+
+[rois.pollen_fill_band]
+anchor = "TopCenter"
+x_frac = 0.5
+y_frac = 0.047
+w_frac = 0.22
+h_frac = 0.022
+dx_logical_px = 0.0
+dy_logical_px = 8.0
+min_width_px = 160
+min_height_px = 14
+scale_height_with_dpi = true
+
+[rois.hive_prompt]
+anchor = "TopCenter"
+x_frac = 0.5
+y_frac = 0.095
+w_frac = 0.18
+h_frac = 0.038
+dx_logical_px = 0.0
+dy_logical_px = 10.0
+min_width_px = 150
+min_height_px = 28
+scale_height_with_dpi = true
+
+[rois.hive_balloon]
+anchor = "Center"
+x_frac = 0.5
+y_frac = 0.34
+w_frac = 0.24
+h_frac = 0.22
+dx_logical_px = 0.0
+dy_logical_px = 0.0
+min_width_px = 120
+min_height_px = 80
+scale_height_with_dpi = false
+
+[rois.buff_strip]
+anchor = "BottomLeft"
+x_frac = 0.02
+y_frac = 0.90
+w_frac = 0.42
+h_frac = 0.048
+dx_logical_px = 0.0
+dy_logical_px = 0.0
+min_width_px = 220
+min_height_px = 36
+scale_height_with_dpi = true
+
+[rois.health_bar]
+anchor = "TopRight"
+x_frac = 0.985
+y_frac = 0.008
+w_frac = 0.12
+h_frac = 0.020
+dx_logical_px = 0.0
+dy_logical_px = 2.0
+min_width_px = 100
+min_height_px = 14
+scale_height_with_dpi = true
+
+[rois.death_vignette]
+anchor = "TopLeft"
+x_frac = 0.0
+y_frac = 0.0
+w_frac = 1.0
+h_frac = 1.0
+dx_logical_px = 0.0
+dy_logical_px = 0.0
+min_width_px = 32
+min_height_px = 32
+scale_height_with_dpi = false
+
+[rois.disconnect_modal]
+anchor = "Center"
+x_frac = 0.5
+y_frac = 0.5
+w_frac = 0.26
+h_frac = 0.24
+dx_logical_px = 0.0
+dy_logical_px = 0.0
+min_width_px = 260
+min_height_px = 160
+scale_height_with_dpi = false
+
+[rois.disconnect_modal_text]
+anchor = "Center"
+x_frac = 0.5
+y_frac = 0.48
+w_frac = 0.23
+h_frac = 0.14
+dx_logical_px = 0.0
+dy_logical_px = 0.0
+min_width_px = 220
+min_height_px = 90
+scale_height_with_dpi = false
+
+[rois.quest_panel]
+anchor = "TopLeft"
+x_frac = 0.01
+y_frac = 0.09
+w_frac = 0.24
+h_frac = 0.56
+dx_logical_px = 0.0
+dy_logical_px = 4.0
+min_width_px = 240
+min_height_px = 260
+scale_height_with_dpi = false
+
+[rois.chat_overlay]
+anchor = "TopLeft"
+x_frac = 0.01
+y_frac = 0.055
+w_frac = 0.28
+h_frac = 0.26
+dx_logical_px = 0.0
+dy_logical_px = 4.0
+min_width_px = 220
+min_height_px = 140
+scale_height_with_dpi = false
+
+[rois.leaderboard_overlay]
+anchor = "TopRight"
+x_frac = 0.99
+y_frac = 0.055
+w_frac = 0.16
+h_frac = 0.30
+dx_logical_px = 0.0
+dy_logical_px = 4.0
+min_width_px = 140
+min_height_px = 160
+scale_height_with_dpi = false
+
+[thresholds.pollen]
+hue_min_deg = 0.0
+hue_max_deg = 62.0
+wrap_hue_min_deg = 340.0
+min_saturation = 0.35
+min_value = 0.25
+unfilled_max_value = 0.26
+unfilled_max_saturation = 0.22
+max_text_gap_frac = 0.14
+
+[thresholds.hive]
+prompt_keycap_min_ncc = 0.60
+claim_hue_min_deg = 95.0
+claim_hue_max_deg = 175.0
+honey_hue_min_deg = 22.0
+honey_hue_max_deg = 60.0
+balloon_min_saturation = 0.45
+balloon_min_value = 0.30
+balloon_min_area_frac = 0.015
+
+[thresholds.haste]
+icon_min_ncc = 0.55
+digit_min_ncc = 0.55
+yellow_hue_min_deg = 38.0
+yellow_hue_max_deg = 70.0
+yellow_min_saturation = 0.45
+yellow_min_value = 0.55
+
+[thresholds.death]
+vignette_red_dominance_min = 38
+vignette_min_coverage = 0.18
+health_empty_max_green_ratio = 0.05
+
+[thresholds.disconnect]
+modal_dark_luma_min = 24
+modal_dark_luma_max = 82
+modal_max_saturation = 0.18
+modal_min_uniform_coverage = 0.55
+button_min_luma = 165
+backdrop_max_mean_luma = 110
+
+[thresholds.hygiene]
+chat_dark_panel_min_coverage = 0.45
+leaderboard_dark_panel_min_coverage = 0.45
+topbar_min_dark_coverage = 0.35
+
+[thresholds.quest_log]
+scrollbar_margin_frac = 0.09
+ncc_seam_min_score = 0.85
+plateau_max_mad = 2.5
+plateau_consecutive_frames = 2
+green_bar_hue_min_deg = 85.0
+green_bar_hue_max_deg = 155.0
+green_bar_min_saturation = 0.35
+green_bar_min_value = 0.30
+green_complete_ratio = 0.98
+max_stitched_strip_height_px = 6144

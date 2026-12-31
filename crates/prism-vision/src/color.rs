@@ -1,6 +1,6 @@
 //! Fast zero-clone BGRA8 pixel, HSV, luminance, scanline profile, and dark-UI contrast helpers.
 
-use image::RgbImage;
+use image::{Rgb, RgbImage};
 use prism_ports::FrameBuffer;
 
 use crate::PixelRect;
@@ -15,13 +15,21 @@ pub struct Hsv {
 }
 
 /// Reads a single `[B, G, R, A]` pixel at `(x, y)` using checked arithmetic.
-pub fn bgra_pixel_at(_frame: &FrameBuffer, _x: u32, _y: u32) -> Option<[u8; 4]> {
-    None
+pub fn bgra_pixel_at(frame: &FrameBuffer, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= frame.width || y >= frame.height {
+        return None;
+    }
+    let idx = (y as usize)
+        .checked_mul(frame.width as usize)?
+        .checked_add(x as usize)?
+        .checked_mul(4)?;
+    let slice = frame.bgra_pixels.get(idx..idx.checked_add(4)?)?;
+    Some([slice[0], slice[1], slice[2], slice[3]])
 }
 
 /// Computes integer BT.601 luminance from `(B, G, R)`.
-pub const fn bgr_to_luma(_b: u8, _g: u8, _r: u8) -> u8 {
-    0
+pub const fn bgr_to_luma(b: u8, g: u8, r: u8) -> u8 {
+    ((299u32 * (r as u32) + 587u32 * (g as u32) + 114u32 * (b as u32)) / 1000) as u8
 }
 
 /// Computes integer BT.601 luminance from a `[B, G, R, A]` pixel.
@@ -30,11 +38,35 @@ pub const fn bgra_to_luma(px: [u8; 4]) -> u8 {
 }
 
 /// Converts `(B, G, R)` channels to [`Hsv`].
-pub fn bgr_to_hsv(_b: u8, _g: u8, _r: u8) -> Hsv {
+pub fn bgr_to_hsv(b: u8, g: u8, r: u8) -> Hsv {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+
+    let h = if delta <= f32::EPSILON {
+        0.0
+    } else if (max - rf).abs() <= f32::EPSILON {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() <= f32::EPSILON {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+
+    let s = if max <= f32::EPSILON {
+        0.0
+    } else {
+        (delta / max).clamp(0.0, 1.0)
+    };
+
     Hsv {
-        h: 0.0,
-        s: 0.0,
-        v: 0.0,
+        h: h.rem_euclid(360.0),
+        s,
+        v: max.clamp(0.0, 1.0),
     }
 }
 
@@ -44,29 +76,143 @@ pub fn bgra_to_hsv(px: [u8; 4]) -> Hsv {
 }
 
 /// Returns `true` if `hue_deg` falls within `range`, handling wrap-around ranges (`min > max`).
-pub fn hue_in_range(_hue_deg: f32, _range: HueRange) -> bool {
-    false
+pub fn hue_in_range(hue_deg: f32, range: HueRange) -> bool {
+    if !hue_deg.is_finite() || !range.min_deg.is_finite() || !range.max_deg.is_finite() {
+        return false;
+    }
+    let h = hue_deg.rem_euclid(360.0);
+    let min = range.min_deg.rem_euclid(360.0);
+    let max = range.max_deg.rem_euclid(360.0);
+    if range.min_deg <= range.max_deg {
+        h >= range.min_deg && h <= range.max_deg
+    } else {
+        h >= min || h <= max
+    }
 }
 
 /// Computes the mean luminance over the clamped ROI inside `frame`.
-pub fn roi_mean_luma(_frame: &FrameBuffer, _roi: PixelRect) -> f32 {
-    0.0
+pub fn roi_mean_luma(frame: &FrameBuffer, roi: PixelRect) -> f32 {
+    let clamped = roi.clamp_to(frame.width, frame.height);
+    if clamped.is_empty() {
+        return 0.0;
+    }
+
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for y in clamped.y..clamped.bottom() {
+        for x in clamped.x..clamped.right() {
+            if let Some(px) = bgra_pixel_at(frame, x, y) {
+                sum = sum.saturating_add(u64::from(bgra_to_luma(px)));
+                count = count.saturating_add(1);
+            }
+        }
+    }
+
+    if count == 0 {
+        0.0
+    } else {
+        sum as f32 / count as f32
+    }
 }
 
 /// Computes per-row mean luminance across the clamped ROI height.
-pub fn roi_row_luma_profile(_frame: &FrameBuffer, _roi: PixelRect) -> Vec<f32> {
-    Vec::new()
+pub fn roi_row_luma_profile(frame: &FrameBuffer, roi: PixelRect) -> Vec<f32> {
+    let clamped = roi.clamp_to(frame.width, frame.height);
+    if clamped.is_empty() {
+        return Vec::new();
+    }
+
+    let mut profile = Vec::with_capacity(clamped.height as usize);
+    for y in clamped.y..clamped.bottom() {
+        let mut row_sum = 0u64;
+        let mut row_count = 0u64;
+        for x in clamped.x..clamped.right() {
+            if let Some(px) = bgra_pixel_at(frame, x, y) {
+                row_sum = row_sum.saturating_add(u64::from(bgra_to_luma(px)));
+                row_count = row_count.saturating_add(1);
+            }
+        }
+        let mean = if row_count == 0 {
+            0.0
+        } else {
+            row_sum as f32 / row_count as f32
+        };
+        profile.push(mean);
+    }
+
+    profile
 }
 
 /// Converts only the clamped ROI inside `frame` from BGRA8 to an owned `RgbImage`.
-pub fn crop_roi_to_rgb(_frame: &FrameBuffer, _roi: PixelRect) -> RgbImage {
-    RgbImage::new(0, 0)
+pub fn crop_roi_to_rgb(frame: &FrameBuffer, roi: PixelRect) -> RgbImage {
+    let clamped = roi.clamp_to(frame.width, frame.height);
+    if clamped.is_empty() {
+        return RgbImage::new(0, 0);
+    }
+
+    let mut out = RgbImage::new(clamped.width, clamped.height);
+    for dy in 0..clamped.height {
+        let sy = clamped.y.saturating_add(dy);
+        for dx in 0..clamped.width {
+            let sx = clamped.x.saturating_add(dx);
+            if let Some([b, g, r, _a]) = bgra_pixel_at(frame, sx, sy) {
+                out.put_pixel(dx, dy, Rgb([r, g, b]));
+            }
+        }
+    }
+    out
+}
+
+fn histogram_percentile(hist: &[usize; 256], total: usize, num: usize, den: usize) -> u8 {
+    let target = (total.saturating_mul(num)) / den.max(1);
+    let mut acc = 0usize;
+    for (bin, &count) in hist.iter().enumerate() {
+        acc = acc.saturating_add(count);
+        if acc > target {
+            return bin as u8;
+        }
+    }
+    255
 }
 
 /// Normalizes game-UI luminance crops for OCR (`D-08`): inverts light-text-on-dark-background
 /// crops (`median < 128`) and applies a 5th–98th percentile contrast stretch into `0..=255`.
-pub fn normalize_dark_ui_luma(_luma: &[u8]) -> Vec<u8> {
-    Vec::new()
+pub fn normalize_dark_ui_luma(luma: &[u8]) -> Vec<u8> {
+    if luma.is_empty() {
+        return Vec::new();
+    }
+
+    let mut raw_hist = [0usize; 256];
+    for &p in luma {
+        raw_hist[usize::from(p)] = raw_hist[usize::from(p)].saturating_add(1);
+    }
+
+    let median = histogram_percentile(&raw_hist, luma.len(), 1, 2);
+    let invert = median < 128;
+
+    let mut polarity_norm = Vec::with_capacity(luma.len());
+    let mut norm_hist = [0usize; 256];
+    for &p in luma {
+        let v = if invert { 255u8.saturating_sub(p) } else { p };
+        polarity_norm.push(v);
+        norm_hist[usize::from(v)] = norm_hist[usize::from(v)].saturating_add(1);
+    }
+
+    let p_low = histogram_percentile(&norm_hist, polarity_norm.len(), 5, 100);
+    let p_high = histogram_percentile(&norm_hist, polarity_norm.len(), 98, 100);
+
+    if p_high <= p_low {
+        return polarity_norm;
+    }
+
+    let span = f32::from(p_high - p_low);
+    for v in &mut polarity_norm {
+        let clamped = (*v).clamp(p_low, p_high);
+        let stretched = (f32::from(clamped - p_low) / span) * 255.0;
+        *v = stretched.round().clamp(0.0, 255.0) as u8;
+    }
+
+    polarity_norm
 }
 
 #[cfg(test)]
@@ -79,15 +225,25 @@ mod tests {
     fn bgra_to_hsv_decodes_bgra_byte_order_accurately() {
         // Pure red in BGRA = [0, 0, 255, 255]
         let red = bgra_to_hsv([0, 0, 255, 255]);
-        assert!((red.h - 0.0).abs() < 0.5 && (red.s - 1.0).abs() < 1e-4 && (red.v - 1.0).abs() < 1e-4);
+        assert!(
+            (red.h - 0.0).abs() < 0.5 && (red.s - 1.0).abs() < 1e-4 && (red.v - 1.0).abs() < 1e-4
+        );
 
         // Pure green in BGRA = [0, 255, 0, 255]
         let green = bgra_to_hsv([0, 255, 0, 255]);
-        assert!((green.h - 120.0).abs() < 0.5 && (green.s - 1.0).abs() < 1e-4 && (green.v - 1.0).abs() < 1e-4);
+        assert!(
+            (green.h - 120.0).abs() < 0.5
+                && (green.s - 1.0).abs() < 1e-4
+                && (green.v - 1.0).abs() < 1e-4
+        );
 
         // Pure blue in BGRA = [255, 0, 0, 255]
         let blue = bgra_to_hsv([255, 0, 0, 255]);
-        assert!((blue.h - 240.0).abs() < 0.5 && (blue.s - 1.0).abs() < 1e-4 && (blue.v - 1.0).abs() < 1e-4);
+        assert!(
+            (blue.h - 240.0).abs() < 0.5
+                && (blue.s - 1.0).abs() < 1e-4
+                && (blue.v - 1.0).abs() < 1e-4
+        );
 
         // Warm BSS amber pollen: R=245, G=165, B=30 -> BGRA = [30, 165, 245, 255]
         let amber = bgra_to_hsv([30, 165, 245, 255]);

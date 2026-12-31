@@ -1,5 +1,7 @@
 //! Declarative versioned vision profile schema (`D-09`) with bounded, symlink-safe override loading.
 
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,8 @@ pub const VISION_PROFILE_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum profile TOML payload size read into memory (`256 KiB`, `T-02-02`).
 pub const MAX_VISION_TOML_BYTES: u64 = 256 * 1024;
+
+const EMBEDDED_DEFAULT_PROFILE_TOML: &str = include_str!("../../../data/vision/default_profile.toml");
 
 /// Reference anchor corner/edge for resolving a [`NormalizedRoi`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -203,25 +207,164 @@ pub struct VisionProfile {
     pub thresholds: VisionThresholds,
 }
 
+fn is_unit_ratio(value: f32) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
+}
+
+fn is_positive_unit_ratio(value: f32) -> bool {
+    value.is_finite() && value > 0.0 && value <= 1.0
+}
+
+fn is_hue_deg(value: f32) -> bool {
+    value.is_finite() && (0.0..=360.0).contains(&value)
+}
+
 impl VisionProfile {
     /// Parses and validates the embedded default `data/vision/default_profile.toml`.
     pub fn embedded_default() -> Result<Self, VisionError> {
-        Err(VisionError::InvalidProfile("unimplemented"))
+        Self::from_toml_str(EMBEDDED_DEFAULT_PROFILE_TOML)
     }
 
     /// Parses and validates a UTF-8 TOML profile string within [`MAX_VISION_TOML_BYTES`].
-    pub fn from_toml_str(_raw: &str) -> Result<Self, VisionError> {
-        Err(VisionError::InvalidProfile("unimplemented"))
+    pub fn from_toml_str(raw: &str) -> Result<Self, VisionError> {
+        if raw.len() as u64 > MAX_VISION_TOML_BYTES {
+            return Err(VisionError::InvalidProfile("file_too_large"));
+        }
+
+        let profile: Self =
+            toml::from_str(raw).map_err(|_| VisionError::InvalidProfile("toml_parse"))?;
+        profile.validate()?;
+        Ok(profile)
     }
 
     /// Loads a runtime override profile from disk with symlink rejection and bounded read (`T-02-02`).
-    pub fn load_from_path(_path: &Path) -> Result<Self, VisionError> {
-        Err(VisionError::InvalidProfile("unimplemented"))
+    pub fn load_from_path(path: &Path) -> Result<Self, VisionError> {
+        let meta = fs::symlink_metadata(path).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                VisionError::InvalidProfile("not_found")
+            } else {
+                VisionError::InvalidProfile("metadata_failed")
+            }
+        })?;
+
+        if meta.file_type().is_symlink() {
+            return Err(VisionError::InvalidProfile("symlink_rejected"));
+        }
+        if !meta.is_file() {
+            return Err(VisionError::InvalidProfile("not_regular_file"));
+        }
+        if meta.len() > MAX_VISION_TOML_BYTES {
+            return Err(VisionError::InvalidProfile("file_too_large"));
+        }
+
+        let file = File::open(path).map_err(|_| VisionError::InvalidProfile("read_failed"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_VISION_TOML_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| VisionError::InvalidProfile("read_failed"))?;
+
+        if bytes.len() as u64 > MAX_VISION_TOML_BYTES {
+            return Err(VisionError::InvalidProfile("file_too_large"));
+        }
+
+        let raw =
+            String::from_utf8(bytes).map_err(|_| VisionError::InvalidProfile("invalid_utf8"))?;
+        Self::from_toml_str(&raw)
     }
 
     /// Validates schema version, identifiers, ROI fractions, and numeric threshold bounds.
     pub fn validate(&self) -> Result<(), VisionError> {
-        Err(VisionError::InvalidProfile("unimplemented"))
+        if self.schema_version != VISION_PROFILE_SCHEMA_VERSION {
+            return Err(VisionError::InvalidProfile("unsupported_schema_version"));
+        }
+
+        let trimmed_id = self.profile_id.trim();
+        if trimmed_id.is_empty() || trimmed_id.len() > 64 {
+            return Err(VisionError::InvalidProfile("invalid_profile_id"));
+        }
+
+        if !is_unit_ratio(self.anchor_loss_confidence_scale) {
+            return Err(VisionError::InvalidProfile("invalid_confidence_scale"));
+        }
+
+        if !self.topbar_logical_height_px.is_finite() || self.topbar_logical_height_px <= 0.0 {
+            return Err(VisionError::InvalidProfile("invalid_topbar_height"));
+        }
+
+        for id in RoiId::ALL {
+            let roi = self.roi(id);
+            if !is_unit_ratio(roi.x_frac)
+                || !is_unit_ratio(roi.y_frac)
+                || !is_positive_unit_ratio(roi.w_frac)
+                || !is_positive_unit_ratio(roi.h_frac)
+                || !roi.dx_logical_px.is_finite()
+                || !roi.dy_logical_px.is_finite()
+            {
+                return Err(VisionError::InvalidProfile("invalid_roi_bounds"));
+            }
+        }
+
+        let t = &self.thresholds;
+        let pollen_ok = is_hue_deg(t.pollen.hue_min_deg)
+            && is_hue_deg(t.pollen.hue_max_deg)
+            && is_hue_deg(t.pollen.wrap_hue_min_deg)
+            && is_unit_ratio(t.pollen.min_saturation)
+            && is_unit_ratio(t.pollen.min_value)
+            && is_unit_ratio(t.pollen.unfilled_max_value)
+            && is_unit_ratio(t.pollen.unfilled_max_saturation)
+            && is_unit_ratio(t.pollen.max_text_gap_frac);
+
+        let hive_ok = is_unit_ratio(t.hive.prompt_keycap_min_ncc)
+            && is_hue_deg(t.hive.claim_hue_min_deg)
+            && is_hue_deg(t.hive.claim_hue_max_deg)
+            && is_hue_deg(t.hive.honey_hue_min_deg)
+            && is_hue_deg(t.hive.honey_hue_max_deg)
+            && is_unit_ratio(t.hive.balloon_min_saturation)
+            && is_unit_ratio(t.hive.balloon_min_value)
+            && is_unit_ratio(t.hive.balloon_min_area_frac);
+
+        let haste_ok = is_unit_ratio(t.haste.icon_min_ncc)
+            && is_unit_ratio(t.haste.digit_min_ncc)
+            && is_hue_deg(t.haste.yellow_hue_min_deg)
+            && is_hue_deg(t.haste.yellow_hue_max_deg)
+            && is_unit_ratio(t.haste.yellow_min_saturation)
+            && is_unit_ratio(t.haste.yellow_min_value);
+
+        let death_ok = is_unit_ratio(t.death.vignette_min_coverage)
+            && is_unit_ratio(t.death.health_empty_max_green_ratio);
+
+        let disconnect_ok = t.disconnect.modal_dark_luma_min <= t.disconnect.modal_dark_luma_max
+            && is_unit_ratio(t.disconnect.modal_max_saturation)
+            && is_unit_ratio(t.disconnect.modal_min_uniform_coverage);
+
+        let hygiene_ok = is_unit_ratio(t.hygiene.chat_dark_panel_min_coverage)
+            && is_unit_ratio(t.hygiene.leaderboard_dark_panel_min_coverage)
+            && is_unit_ratio(t.hygiene.topbar_min_dark_coverage);
+
+        let quest_log_ok = is_unit_ratio(t.quest_log.scrollbar_margin_frac)
+            && is_unit_ratio(t.quest_log.ncc_seam_min_score)
+            && t.quest_log.plateau_max_mad.is_finite()
+            && t.quest_log.plateau_max_mad >= 0.0
+            && t.quest_log.plateau_consecutive_frames >= 1
+            && is_hue_deg(t.quest_log.green_bar_hue_min_deg)
+            && is_hue_deg(t.quest_log.green_bar_hue_max_deg)
+            && is_unit_ratio(t.quest_log.green_bar_min_saturation)
+            && is_unit_ratio(t.quest_log.green_bar_min_value)
+            && is_unit_ratio(t.quest_log.green_complete_ratio)
+            && t.quest_log.max_stitched_strip_height_px >= 64;
+
+        if !(pollen_ok
+            && hive_ok
+            && haste_ok
+            && death_ok
+            && disconnect_ok
+            && hygiene_ok
+            && quest_log_ok)
+        {
+            return Err(VisionError::InvalidProfile("invalid_thresholds"));
+        }
+
+        Ok(())
     }
 
     /// Looks up the declarative [`NormalizedRoi`] for `id`.
@@ -295,10 +438,10 @@ mod tests {
         // Invalid UTF-8
         let non_utf8_path = dir.path().join("non_utf8.toml");
         fs::write(&non_utf8_path, [0xFFu8, 0xFE, 0xFD]).unwrap();
-        assert!(matches!(
+        assert_eq!(
             VisionProfile::load_from_path(&non_utf8_path),
-            Err(VisionError::InvalidProfile(_))
-        ));
+            Err(VisionError::InvalidProfile("invalid_utf8"))
+        );
 
         // Malformed TOML
         let bad_toml_path = dir.path().join("malformed.toml");
@@ -355,14 +498,14 @@ mod tests {
                     Err(VisionError::InvalidProfile("symlink_rejected"))
                 );
             }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) => {
-                // On Windows without Developer Mode / SeCreateSymbolicLinkPrivilege, verify
-                // symlink rejection directly via helper on a synthetic symlink check if needed,
-                // or ensure non-regular directory path is rejected cleanly.
-                assert!(matches!(
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(1314) =>
+            {
+                assert_eq!(
                     VisionProfile::load_from_path(dir.path()),
                     Err(VisionError::InvalidProfile("not_regular_file"))
-                ));
+                );
             }
             Err(err) => panic!("unexpected error creating symlink for test: {err}"),
         }

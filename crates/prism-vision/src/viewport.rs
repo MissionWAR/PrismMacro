@@ -2,13 +2,67 @@
 
 use prism_ports::FrameBuffer;
 
-use crate::profile::{RoiId, VisionProfile};
+use crate::profile::{AnchorKind, RoiId, VisionProfile};
 use crate::{HudAnchors, PixelRect};
+
+/// Minimum effective DPI scale factor clamped by [`ViewportMapper::effective_dpi_scale`].
+const MIN_DPI_SCALE: f32 = 0.5;
+/// Maximum effective DPI scale factor clamped by [`ViewportMapper::effective_dpi_scale`].
+const MAX_DPI_SCALE: f32 = 4.0;
 
 /// Resolves normalized profile ROIs into clamped pixel coordinates across resolutions & DPI scales.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewportMapper<'a> {
     profile: &'a VisionProfile,
+}
+
+fn clamp_non_empty_rect(
+    raw_x: f32,
+    raw_y: f32,
+    raw_w: f32,
+    raw_h: f32,
+    frame_width: u32,
+    frame_height: u32,
+) -> PixelRect {
+    if frame_width == 0 || frame_height == 0 {
+        return PixelRect::default();
+    }
+
+    let max_x = frame_width.saturating_sub(1);
+    let max_y = frame_height.saturating_sub(1);
+
+    let x = if raw_x.is_finite() {
+        (raw_x.round().max(0.0) as u32).min(max_x)
+    } else {
+        0
+    };
+    let y = if raw_y.is_finite() {
+        (raw_y.round().max(0.0) as u32).min(max_y)
+    } else {
+        0
+    };
+
+    let avail_w = frame_width.saturating_sub(x).max(1);
+    let avail_h = frame_height.saturating_sub(y).max(1);
+
+    let width = if raw_w.is_finite() {
+        (raw_w.round().max(1.0) as u32).clamp(1, avail_w)
+    } else {
+        1
+    };
+    let height = if raw_h.is_finite() {
+        (raw_h.round().max(1.0) as u32).clamp(1, avail_h)
+    } else {
+        1
+    };
+
+    PixelRect {
+        x,
+        y,
+        width,
+        height,
+    }
+    .clamp_to(frame_width, frame_height)
 }
 
 impl<'a> ViewportMapper<'a> {
@@ -18,41 +72,213 @@ impl<'a> ViewportMapper<'a> {
     }
 
     /// Clamps a DPI scale into a safe finite range (`0.5..=4.0`), defaulting invalid values to `1.0`.
-    pub fn effective_dpi_scale(_dpi_scale: f32) -> f32 {
-        0.0
+    pub fn effective_dpi_scale(dpi_scale: f32) -> f32 {
+        if dpi_scale.is_finite() && dpi_scale > 0.0 {
+            dpi_scale.clamp(MIN_DPI_SCALE, MAX_DPI_SCALE)
+        } else {
+            1.0
+        }
     }
 
     /// Resolves a client-relative ROI purely from frame dimensions and DPI scale.
     pub fn resolve_proportional_roi(
         &self,
-        _frame_width: u32,
-        _frame_height: u32,
-        _dpi_scale: f32,
-        _roi_id: RoiId,
+        frame_width: u32,
+        frame_height: u32,
+        dpi_scale: f32,
+        roi_id: RoiId,
     ) -> PixelRect {
-        let _ = self.profile;
-        PixelRect::default()
+        if frame_width == 0 || frame_height == 0 {
+            return PixelRect::default();
+        }
+
+        let spec = self.profile.roi(roi_id);
+        let scale = Self::effective_dpi_scale(dpi_scale);
+        let fw = frame_width as f32;
+        let fh = frame_height as f32;
+
+        let raw_w = (spec.w_frac * fw)
+            .max(spec.min_width_px as f32)
+            .min(fw);
+
+        let base_h = (spec.h_frac * fh).max(spec.min_height_px as f32);
+        let raw_h = if spec.scale_height_with_dpi {
+            (base_h * scale).min(fh)
+        } else {
+            base_h.min(fh)
+        };
+
+        let dx = spec.dx_logical_px * scale;
+        let dy = spec.dy_logical_px * scale;
+
+        let (raw_x, raw_y) = match spec.anchor {
+            AnchorKind::TopLeft => (spec.x_frac * fw + dx, spec.y_frac * fh + dy),
+            AnchorKind::TopCenter => (spec.x_frac * fw - raw_w * 0.5 + dx, spec.y_frac * fh + dy),
+            AnchorKind::TopRight => (spec.x_frac * fw - raw_w + dx, spec.y_frac * fh + dy),
+            AnchorKind::LeftCenter => (spec.x_frac * fw + dx, spec.y_frac * fh - raw_h * 0.5 + dy),
+            AnchorKind::Center => (
+                spec.x_frac * fw - raw_w * 0.5 + dx,
+                spec.y_frac * fh - raw_h * 0.5 + dy,
+            ),
+            AnchorKind::BottomLeft => (spec.x_frac * fw + dx, spec.y_frac * fh - raw_h + dy),
+            AnchorKind::BottomCenter => (
+                spec.x_frac * fw - raw_w * 0.5 + dx,
+                spec.y_frac * fh - raw_h + dy,
+            ),
+        };
+
+        clamp_non_empty_rect(raw_x, raw_y, raw_w, raw_h, frame_width, frame_height)
     }
 
     /// Resolves a client-relative ROI, refining against detected [`HudAnchors`] when available
     /// and gracefully falling back to proportional DPI-scaled geometry when anchors are absent (`D-12`).
     pub fn resolve_roi(
         &self,
-        _frame: &FrameBuffer,
-        _anchors: &HudAnchors,
-        _roi_id: RoiId,
+        frame: &FrameBuffer,
+        anchors: &HudAnchors,
+        roi_id: RoiId,
     ) -> PixelRect {
-        PixelRect::default()
+        if frame.width == 0 || frame.height == 0 {
+            return PixelRect::default();
+        }
+
+        let scale = Self::effective_dpi_scale(frame.dpi_scale);
+
+        match roi_id {
+            RoiId::Topbar => {
+                if let Some(tb) = anchors.topbar {
+                    let clamped = tb.clamp_to(frame.width, frame.height);
+                    if !clamped.is_empty() {
+                        return clamped;
+                    }
+                }
+            }
+            RoiId::PollenBar => {
+                if let Some(pb) = anchors.pollen_bar {
+                    let clamped = pb.clamp_to(frame.width, frame.height);
+                    if !clamped.is_empty() {
+                        return clamped;
+                    }
+                }
+                if let Some(tb) = anchors.topbar
+                    && !tb.is_empty()
+                {
+                    let prop = self.resolve_proportional_roi(
+                        frame.width,
+                        frame.height,
+                        frame.dpi_scale,
+                        RoiId::PollenBar,
+                    );
+                    let y = tb.bottom().saturating_add((6.0 * scale).round() as u32);
+                    return clamp_non_empty_rect(
+                        prop.x as f32,
+                        y as f32,
+                        prop.width as f32,
+                        prop.height as f32,
+                        frame.width,
+                        frame.height,
+                    );
+                }
+            }
+            RoiId::PollenFillBand => {
+                if let Some(pb) = anchors.pollen_bar {
+                    let clamped_pb = pb.clamp_to(frame.width, frame.height);
+                    if !clamped_pb.is_empty() {
+                        let inset_x = (clamped_pb.width / 24).min(clamped_pb.width / 4);
+                        let inset_y = (clamped_pb.height / 6).min(clamped_pb.height / 4);
+                        let x = clamped_pb.x.saturating_add(inset_x);
+                        let y = clamped_pb.y.saturating_add(inset_y);
+                        let width = clamped_pb
+                            .width
+                            .saturating_sub(inset_x.saturating_mul(2))
+                            .max(1);
+                        let height = clamped_pb
+                            .height
+                            .saturating_sub(inset_y.saturating_mul(2))
+                            .max(1);
+                        return clamp_non_empty_rect(
+                            x as f32,
+                            y as f32,
+                            width as f32,
+                            height as f32,
+                            frame.width,
+                            frame.height,
+                        );
+                    }
+                }
+            }
+            RoiId::HivePrompt => {
+                if let Some(pb) = anchors.pollen_bar {
+                    let clamped_pb = pb.clamp_to(frame.width, frame.height);
+                    if !clamped_pb.is_empty() {
+                        let prop = self.resolve_proportional_roi(
+                            frame.width,
+                            frame.height,
+                            frame.dpi_scale,
+                            RoiId::HivePrompt,
+                        );
+                        let center_x = clamped_pb.x as f32 + clamped_pb.width as f32 * 0.5;
+                        let raw_x = center_x - prop.width as f32 * 0.5;
+                        let raw_y = clamped_pb.bottom() as f32 + 8.0 * scale;
+                        return clamp_non_empty_rect(
+                            raw_x,
+                            raw_y,
+                            prop.width as f32,
+                            prop.height as f32,
+                            frame.width,
+                            frame.height,
+                        );
+                    }
+                }
+            }
+            RoiId::QuestPanel => {
+                if let Some(qp) = anchors.quest_panel {
+                    let clamped = qp.clamp_to(frame.width, frame.height);
+                    if !clamped.is_empty() {
+                        return clamped;
+                    }
+                }
+                if let Some(tb) = anchors.topbar
+                    && !tb.is_empty()
+                {
+                    let prop = self.resolve_proportional_roi(
+                        frame.width,
+                        frame.height,
+                        frame.dpi_scale,
+                        RoiId::QuestPanel,
+                    );
+                    let min_y = tb.bottom().saturating_add((6.0 * scale).round() as u32);
+                    let y = prop.y.max(min_y);
+                    return clamp_non_empty_rect(
+                        prop.x as f32,
+                        y as f32,
+                        prop.width as f32,
+                        prop.height as f32,
+                        frame.width,
+                        frame.height,
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        self.resolve_proportional_roi(frame.width, frame.height, frame.dpi_scale, roi_id)
     }
 
     /// Returns clamped normalized `(0.0..=1.0, 0.0..=1.0)` center coordinates for `roi_id`.
     pub fn roi_center_normalized(
         &self,
-        _frame: &FrameBuffer,
-        _anchors: &HudAnchors,
-        _roi_id: RoiId,
+        frame: &FrameBuffer,
+        anchors: &HudAnchors,
+        roi_id: RoiId,
     ) -> (f32, f32) {
-        (0.0, 0.0)
+        if frame.width == 0 || frame.height == 0 {
+            return (0.0, 0.0);
+        }
+        let rect = self.resolve_roi(frame, anchors, roi_id);
+        let cx = ((rect.x as f32 + rect.width as f32 * 0.5) / frame.width as f32).clamp(0.0, 1.0);
+        let cy = ((rect.y as f32 + rect.height as f32 * 0.5) / frame.height as f32).clamp(0.0, 1.0);
+        (cx, cy)
     }
 }
 
