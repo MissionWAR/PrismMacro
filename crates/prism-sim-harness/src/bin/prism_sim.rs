@@ -1,9 +1,15 @@
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use prism_core::{ConfigStore, validate_profile_name};
 use prism_protocol::AppConfig;
-use prism_sim_harness::{DEFAULT_SOAK_SEED, SimScenario};
+use prism_sim_harness::{
+    DEFAULT_SOAK_SEED, MAX_SIM_DURATION_MS, MAX_SIM_TICKS, SimScenario, run_named_scenario,
+};
+use tempfile::NamedTempFile;
 
 /// CLI arguments for the deterministic offline Prism Macro simulator (`prism-sim`).
 #[derive(Debug, Parser)]
@@ -41,20 +47,154 @@ struct CliArgs {
     output: Option<PathBuf>,
 }
 
+fn reject_symlink_flag(is_symlink: bool, role: &str) -> Result<(), String> {
+    if is_symlink {
+        return Err(format!(
+            "refusing to write to symlinked {role} path for safety"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_output_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("output path must not be empty".to_owned());
+    }
+
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("output path must not contain parent-directory traversal ('..')".to_owned());
+    }
+
+    let Some(file_name) = path.file_name() else {
+        return Err("output path must include a valid file name".to_owned());
+    };
+    if file_name.is_empty() {
+        return Err("output path file name must not be empty".to_owned());
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            reject_symlink_flag(meta.file_type().is_symlink(), "output")?;
+            if meta.is_dir() {
+                return Err("output path must reference a file, not a directory".to_owned());
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "unable to inspect output path metadata ({:?})",
+                err.kind()
+            ));
+        }
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => reject_symlink_flag(meta.file_type().is_symlink(), "output parent")?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "unable to inspect output parent metadata ({:?})",
+                    err.kind()
+                ));
+            }
+        }
+    }
+
     Ok(path.to_path_buf())
 }
 
-fn write_report_atomically(_path: &Path, _json: &str) -> Result<(), String> {
-    Err("write_report_atomically not yet implemented".to_owned())
+fn write_report_atomically(path: &Path, json: &str) -> Result<(), String> {
+    let validated = validate_output_path(path)?;
+    let parent = match validated.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+
+    fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "failed to prepare output parent directory ({:?})",
+            err.kind()
+        )
+    })?;
+
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        reject_symlink_flag(meta.file_type().is_symlink(), "output parent")?;
+    }
+
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|err| {
+        format!(
+            "failed to create temporary output file in target directory ({:?})",
+            err.kind()
+        )
+    })?;
+    tmp.write_all(json.as_bytes())
+        .map_err(|err| format!("failed to write temporary output file ({:?})", err.kind()))?;
+    if !json.ends_with('\n') {
+        tmp.write_all(b"\n")
+            .map_err(|err| format!("failed to write trailing newline ({:?})", err.kind()))?;
+    }
+    tmp.flush()
+        .map_err(|err| format!("failed to flush temporary output file ({:?})", err.kind()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|err| format!("failed to sync temporary output file ({:?})", err.kind()))?;
+
+    tmp.persist(&validated).map_err(|err| {
+        format!(
+            "failed to atomically persist output file ({:?})",
+            err.error.kind()
+        )
+    })?;
+
+    Ok(())
 }
 
-fn load_cli_config(_profile: Option<&str>, _config_dir: Option<&Path>) -> Result<AppConfig, String> {
-    Ok(AppConfig::default())
+fn load_cli_config(profile: Option<&str>, config_dir: Option<&Path>) -> Result<AppConfig, String> {
+    let Some(name) = profile else {
+        return Ok(AppConfig::default());
+    };
+
+    validate_profile_name(name).map_err(|err| err.to_string())?;
+    let store = ConfigStore::from_environment(config_dir.map(Path::to_path_buf))
+        .map_err(|err| err.to_string())?;
+    store.load_or_default(name).map_err(|err| err.to_string())
 }
 
-fn execute_cli(_args: &CliArgs) -> Result<Option<String>, String> {
-    Err("execute_cli not yet implemented".to_owned())
+fn execute_cli(args: &CliArgs) -> Result<Option<String>, String> {
+    if let Some(duration_ms) = args.duration_ms
+        && (duration_ms == 0 || duration_ms > MAX_SIM_DURATION_MS)
+    {
+        return Err(format!(
+            "duration-ms {duration_ms} is outside permitted bounds 1..={MAX_SIM_DURATION_MS}"
+        ));
+    }
+
+    if let Some(max_ticks) = args.max_ticks
+        && (max_ticks == 0 || max_ticks > MAX_SIM_TICKS)
+    {
+        return Err(format!(
+            "max-ticks {max_ticks} is outside permitted bounds 1..={MAX_SIM_TICKS}"
+        ));
+    }
+
+    let config = load_cli_config(args.profile.as_deref(), args.config_dir.as_deref())?;
+    let report = run_named_scenario(args.scenario, config, args.seed, args.duration_ms)
+        .map_err(|err| err.to_string())?;
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|err| format!("failed to serialize scenario report: {err}"))?;
+
+    if let Some(output_path) = args.output.as_deref() {
+        write_report_atomically(output_path, &json)?;
+        Ok(None)
+    } else {
+        Ok(Some(json))
+    }
 }
 
 fn main() -> ExitCode {
@@ -77,7 +217,7 @@ mod tests {
     use std::fs;
 
     use prism_core::ConfigStore;
-    use prism_sim_harness::{MAX_SIM_DURATION_MS, MAX_SIM_TICKS, ScenarioReport};
+    use prism_sim_harness::ScenarioReport;
     use tempfile::TempDir;
 
     use super::*;
@@ -100,6 +240,10 @@ mod tests {
         let empty_output = validate_output_path(Path::new(""));
         assert!(empty_output.is_err(), "expected empty output path to fail");
 
+        // Direct symlink guard check works on every OS regardless of privilege level
+        assert!(reject_symlink_flag(true, "output").is_err());
+        assert!(reject_symlink_flag(false, "output").is_ok());
+
         // Invalid profile name must be rejected via prism_core::validate_profile_name
         let bad_profile = load_cli_config(Some("../bad"), None);
         assert!(
@@ -107,7 +251,17 @@ mod tests {
             "expected ../bad profile name to be rejected"
         );
 
-        // Excessive duration_ms must be rejected
+        // Zero and excessive duration_ms must be rejected
+        let args_zero_duration = CliArgs::try_parse_from([
+            "prism-sim",
+            "--scenario",
+            "quick-gather",
+            "--duration-ms",
+            "0",
+        ])
+        .unwrap();
+        assert!(execute_cli(&args_zero_duration).is_err());
+
         let args_bad_duration = CliArgs::try_parse_from([
             "prism-sim",
             "--scenario",
@@ -121,7 +275,17 @@ mod tests {
             "expected duration_ms > MAX_SIM_DURATION_MS to be rejected"
         );
 
-        // Excessive max_ticks must be rejected
+        // Zero and excessive max_ticks must be rejected
+        let args_zero_ticks = CliArgs::try_parse_from([
+            "prism-sim",
+            "--scenario",
+            "quick-gather",
+            "--max-ticks",
+            "0",
+        ])
+        .unwrap();
+        assert!(execute_cli(&args_zero_ticks).is_err());
+
         let args_bad_ticks = CliArgs::try_parse_from([
             "prism-sim",
             "--scenario",

@@ -1,0 +1,31 @@
+---
+source: crates/prism-sim-harness/tests/trace_snapshots.rs
+expression: report
+---
+{
+  "scenario": "mid-hold-stop",
+  "seed": 5787769093253706034,
+  "finalLifecycle": "Idle",
+  "finalVirtualMs": 120,
+  "tickCount": 1,
+  "totalEvents": 2,
+  "finalHeldKeys": 0,
+  "peakHeldKeys": 1,
+  "traceSha256": "d74f7f22b3ee70b06de3b92e6a89ac80c636be10980a25f2abae5259184e74ff",
+  "timeline": [
+    {
+      "virtualMs": 0,
+      "action": {
+        "kind": "keyDown",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 120,
+      "action": {
+        "kind": "keyUp",
+        "key": "W"
+      }
+    }
+  ]
+}
