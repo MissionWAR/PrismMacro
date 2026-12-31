@@ -394,17 +394,21 @@ describe("Prism Macro desktop shell", () => {
 
     // Overflow: emit 515 additional entries (516 total -> capped at 500, oldest 16 evicted FIFO)
     await act(async () => {
+      const emissions: Promise<void>[] = [];
       for (let i = 1; i <= 515; i += 1) {
-        await emit(
-          EVENT_LOG,
-          makeLogEvent({
-            timestampMs: i * 100,
-            level: i % 10 === 0 ? "Error" : "Info",
-            target: "prism_core::sim",
-            message: `Log entry #${i}`,
-          }),
+        emissions.push(
+          emit(
+            EVENT_LOG,
+            makeLogEvent({
+              timestampMs: i * 100,
+              level: i % 10 === 0 ? "Error" : "Info",
+              target: "prism_core::sim",
+              message: `Log entry #${i}`,
+            }),
+          ),
         );
       }
+      await Promise.all(emissions);
     });
 
     expect(
