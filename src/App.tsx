@@ -1,7 +1,9 @@
 import { useEffect } from "react";
 
 import { ControlBar } from "@/components/ControlBar";
+import { LogStream } from "@/components/LogStream";
 import { SidebarNav } from "@/components/SidebarNav";
+import { StatusSummary } from "@/components/StatusSummary";
 import { selectActiveSection, useMacroStore } from "@/store/macroStore";
 
 export function App() {
@@ -18,6 +20,14 @@ export function App() {
           <h1 className="text-[18px] font-semibold leading-[1.22] text-balance">
             {activeSection}
           </h1>
+          {activeSection === "Dashboard" ? (
+            <>
+              <StatusSummary />
+              <LogStream />
+            </>
+          ) : activeSection === "Logs" ? (
+            <LogStream fullHeight />
+          ) : null}
         </main>
       </div>
     </div>
