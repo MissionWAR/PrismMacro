@@ -1,0 +1,40 @@
+[package]
+name = "prism-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Prism Macro desktop composition root"
+
+[lib]
+name = "prism_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-log = "2.10.2"
+
+prism-protocol = { workspace = true }
+prism-ports = { workspace = true }
+prism-vision = { workspace = true }
+prism-plugins-api = { workspace = true }
+prism-core = { workspace = true }
+prism-platform-win32 = { workspace = true }
+prism-sim-harness = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2.5.5"
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -13,6 +13,7 @@ dist-ssr/
 
 # Tauri
 src-tauri/target/
+src-tauri/gen/schemas/
 
 # Environment & Secrets
 .env
