@@ -3,15 +3,16 @@
 //! engine for Prism Macro (`FOUND-02`, `D-09`, `D-10`, `D-11`, `D-12`).
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prism_core::{ConfigError, EngineError, EngineRunner, SafeInputController};
+use prism_core::{ConfigError, EngineError, EngineRunner, SafeInputController, StepOutcome};
 use prism_plugins_api::StubGatherStrategy;
 use prism_ports::{
     CaptureError, Clock, FrameBuffer, InputDriver, InputError, LogicalKey, MouseButton, RunSignal,
-    ScreenCapture, WaitOutcome, WindowError, WindowId, WindowInfo, WindowManager,
+    ScreenCapture, SignalState, WaitOutcome, WindowError, WindowId, WindowInfo, WindowManager,
 };
 use prism_protocol::{AppConfig, LifecycleState, RunMode};
 use prism_vision::StubVisionPipeline;
@@ -106,16 +107,44 @@ impl VirtualClock {
         }
     }
 
-    pub fn advance_ms(&self, _delta_ms: u64) -> u64 {
-        self.now_ms.load(Ordering::Acquire)
+    pub fn advance_ms(&self, delta_ms: u64) -> u64 {
+        let mut current = self.now_ms.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(delta_ms);
+            match self.now_ms.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
-    pub fn schedule_fault(&self, _trigger_at_ms: u64, _kind: FaultKind) {}
+    pub fn schedule_fault(&self, trigger_at_ms: u64, kind: FaultKind) {
+        let mut queue = self.faults.lock().unwrap_or_else(|p| p.into_inner());
+        let insert_idx = queue
+            .iter()
+            .position(|existing| existing.trigger_at_ms > trigger_at_ms)
+            .unwrap_or(queue.len());
+        queue.insert(
+            insert_idx,
+            ScheduledFault {
+                trigger_at_ms,
+                kind,
+            },
+        );
+    }
 
-    pub fn schedule_faults<I>(&self, _faults: I)
+    pub fn schedule_faults<I>(&self, faults: I)
     where
         I: IntoIterator<Item = ScheduledFault>,
     {
+        for fault in faults {
+            self.schedule_fault(fault.trigger_at_ms, fault.kind);
+        }
     }
 
     pub fn clear_faults(&self) {
@@ -133,7 +162,50 @@ impl Clock for VirtualClock {
         self.now_ms.load(Ordering::Acquire)
     }
 
-    fn sleep_interruptible(&self, _duration: Duration, _signal: &RunSignal) -> WaitOutcome {
+    fn sleep_interruptible(&self, duration: Duration, signal: &RunSignal) -> WaitOutcome {
+        if let Some(interrupted) = signal.interrupted_state() {
+            return WaitOutcome::from(interrupted);
+        }
+
+        let t0 = self.now_ms.load(Ordering::Acquire);
+        let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let target = t0.saturating_add(duration_ms);
+
+        let triggered_fault = {
+            let mut queue = self.faults.lock().unwrap_or_else(|p| p.into_inner());
+            if queue
+                .front()
+                .is_some_and(|fault| fault.trigger_at_ms <= target)
+            {
+                queue.pop_front()
+            } else {
+                None
+            }
+        };
+
+        if let Some(fault) = triggered_fault {
+            let fault_ms = fault.trigger_at_ms.max(t0);
+            self.now_ms.store(fault_ms, Ordering::Release);
+            return match fault.kind {
+                FaultKind::Stop => {
+                    signal.request_stop();
+                    WaitOutcome::Stopped
+                }
+                FaultKind::Pause => {
+                    signal.request_pause();
+                    WaitOutcome::Paused
+                }
+                FaultKind::FocusLost => {
+                    signal.notify_focus_lost();
+                    WaitOutcome::FocusLost
+                }
+                FaultKind::SimulatedPanic => {
+                    panic!("prism-sim injected chaos panic at {fault_ms}ms");
+                }
+            };
+        }
+
+        self.now_ms.store(target, Ordering::Release);
         WaitOutcome::Completed
     }
 }
@@ -197,9 +269,64 @@ pub struct RecordedInputEvent {
     pub action: RecordedAction,
 }
 
+fn update_hasher_with_str(hasher: &mut Sha256, value: &str) {
+    let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn update_hasher_with_event(hasher: &mut Sha256, event: &RecordedInputEvent) {
+    hasher.update(event.virtual_ms.to_le_bytes());
+    match &event.action {
+        RecordedAction::KeyDown { key } => {
+            hasher.update([1u8]);
+            update_hasher_with_str(hasher, key);
+        }
+        RecordedAction::KeyUp { key } => {
+            hasher.update([2u8]);
+            update_hasher_with_str(hasher, key);
+        }
+        RecordedAction::MouseDown { button } => {
+            hasher.update([3u8]);
+            update_hasher_with_str(hasher, button);
+        }
+        RecordedAction::MouseUp { button } => {
+            hasher.update([4u8]);
+            update_hasher_with_str(hasher, button);
+        }
+        RecordedAction::MouseMoveNormalized { x_milli, y_milli } => {
+            hasher.update([5u8]);
+            hasher.update(x_milli.to_le_bytes());
+            hasher.update(y_milli.to_le_bytes());
+        }
+        RecordedAction::MouseMoveRelative { dx, dy } => {
+            hasher.update([6u8]);
+            hasher.update(dx.to_le_bytes());
+            hasher.update(dy.to_le_bytes());
+        }
+        RecordedAction::MouseScroll { delta_notches } => {
+            hasher.update([7u8]);
+            hasher.update(delta_notches.to_le_bytes());
+        }
+    }
+}
+
+fn finalize_sha256_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Computes the deterministic lowercase 64-char SHA-256 hex digest over a canonical event slice.
-pub fn compute_trace_sha256(_events: &[RecordedInputEvent]) -> String {
-    String::new()
+pub fn compute_trace_sha256(events: &[RecordedInputEvent]) -> String {
+    let mut hasher = Sha256::new();
+    for event in events {
+        update_hasher_with_event(&mut hasher, event);
+    }
+    finalize_sha256_hex(hasher)
 }
 
 struct RecorderState {
@@ -250,9 +377,8 @@ impl RecorderHandle {
     }
 
     pub fn trace_sha256(&self) -> String {
-        let _guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = (&_guard.retain_events, &_guard.hasher);
-        String::new()
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        finalize_sha256_hex(guard.hasher.clone())
     }
 }
 
@@ -298,35 +424,108 @@ impl RecordingInputDriver {
             state: Arc::clone(&self.state),
         }
     }
+
+    fn record_with<F>(&self, action: RecordedAction, mutate_held: F)
+    where
+        F: FnOnce(&mut RecorderState),
+    {
+        let event = RecordedInputEvent {
+            virtual_ms: self.clock.now_ms(),
+            action,
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        mutate_held(&mut guard);
+        let held_now = guard.held_keys.len() + guard.held_buttons.len();
+        if held_now > guard.peak_held_count {
+            guard.peak_held_count = held_now;
+        }
+        guard.total_events = guard.total_events.saturating_add(1);
+        update_hasher_with_event(&mut guard.hasher, &event);
+        if guard.retain_events {
+            guard.events.push(event);
+        }
+    }
 }
 
 impl InputDriver for RecordingInputDriver {
-    fn key_down(&mut self, _key: LogicalKey) -> Result<(), InputError> {
-        let _ = self.clock.now_ms();
+    fn key_down(&mut self, key: LogicalKey) -> Result<(), InputError> {
+        self.record_with(
+            RecordedAction::KeyDown {
+                key: logical_key_name(key).to_owned(),
+            },
+            |state| {
+                if !state.held_keys.contains(&key) {
+                    state.held_keys.push(key);
+                }
+            },
+        );
         Ok(())
     }
 
-    fn key_up(&mut self, _key: LogicalKey) -> Result<(), InputError> {
+    fn key_up(&mut self, key: LogicalKey) -> Result<(), InputError> {
+        self.record_with(
+            RecordedAction::KeyUp {
+                key: logical_key_name(key).to_owned(),
+            },
+            |state| {
+                if let Some(pos) = state.held_keys.iter().rposition(|held| *held == key) {
+                    state.held_keys.remove(pos);
+                }
+            },
+        );
         Ok(())
     }
 
-    fn mouse_move_normalized(&mut self, _x_norm: f32, _y_norm: f32) -> Result<(), InputError> {
+    fn mouse_move_normalized(&mut self, x_norm: f32, y_norm: f32) -> Result<(), InputError> {
+        if !x_norm.is_finite() || !y_norm.is_finite() {
+            return Err(InputError::InvalidCoordinate(format!(
+                "non-finite normalized mouse coordinate ({x_norm}, {y_norm})"
+            )));
+        }
+        let x_milli = (x_norm * 1000.0).round() as i32;
+        let y_milli = (y_norm * 1000.0).round() as i32;
+        self.record_with(
+            RecordedAction::MouseMoveNormalized { x_milli, y_milli },
+            |_| {},
+        );
         Ok(())
     }
 
-    fn mouse_move_relative(&mut self, _dx: i32, _dy: i32) -> Result<(), InputError> {
+    fn mouse_move_relative(&mut self, dx: i32, dy: i32) -> Result<(), InputError> {
+        self.record_with(RecordedAction::MouseMoveRelative { dx, dy }, |_| {});
         Ok(())
     }
 
-    fn mouse_down(&mut self, _button: MouseButton) -> Result<(), InputError> {
+    fn mouse_down(&mut self, button: MouseButton) -> Result<(), InputError> {
+        self.record_with(
+            RecordedAction::MouseDown {
+                button: mouse_button_name(button).to_owned(),
+            },
+            |state| {
+                if !state.held_buttons.contains(&button) {
+                    state.held_buttons.push(button);
+                }
+            },
+        );
         Ok(())
     }
 
-    fn mouse_up(&mut self, _button: MouseButton) -> Result<(), InputError> {
+    fn mouse_up(&mut self, button: MouseButton) -> Result<(), InputError> {
+        self.record_with(
+            RecordedAction::MouseUp {
+                button: mouse_button_name(button).to_owned(),
+            },
+            |state| {
+                if let Some(pos) = state.held_buttons.iter().rposition(|held| *held == button) {
+                    state.held_buttons.remove(pos);
+                }
+            },
+        );
         Ok(())
     }
 
-    fn mouse_scroll(&mut self, _delta_notches: i32) -> Result<(), InputError> {
+    fn mouse_scroll(&mut self, delta_notches: i32) -> Result<(), InputError> {
+        self.record_with(RecordedAction::MouseScroll { delta_notches }, |_| {});
         Ok(())
     }
 }
@@ -619,21 +818,96 @@ pub struct SoakReport {
 /// Executes a named deterministic scenario and returns its canonical [`ScenarioReport`].
 pub fn run_named_scenario(
     scenario: SimScenario,
-    _config: AppConfig,
+    config: AppConfig,
     seed: u64,
-    _duration_ms: Option<u64>,
+    duration_ms: Option<u64>,
 ) -> Result<ScenarioReport, SimError> {
+    if let Some(requested_ms) = duration_ms
+        && (requested_ms == 0 || requested_ms > MAX_SIM_DURATION_MS)
+    {
+        return Err(SimError::InvalidDuration {
+            requested_ms,
+            max_ms: MAX_SIM_DURATION_MS,
+        });
+    }
+
+    if scenario == SimScenario::ChaosSoak {
+        return Err(SimError::Io(
+            "chaos soak scenario is not yet implemented".to_owned(),
+        ));
+    }
+
+    let mut bundle = build_dry_run_runner(config)?;
+    bundle.runner.start()?;
+
+    match scenario {
+        SimScenario::QuickGather => {
+            for _ in 0..10 {
+                bundle.runner.tick()?;
+            }
+            bundle.runner.stop();
+        }
+        SimScenario::PauseResume => {
+            bundle.clock.schedule_fault(300, FaultKind::Pause);
+            for _ in 0..20 {
+                bundle.runner.tick()?;
+                if bundle.runner.lifecycle() == LifecycleState::Paused {
+                    break;
+                }
+            }
+            bundle.clock.advance_ms(250);
+            bundle.runner.resume()?;
+            for _ in 0..3 {
+                bundle.runner.tick()?;
+            }
+            bundle.runner.stop();
+        }
+        SimScenario::FocusLoss => {
+            bundle.clock.schedule_fault(500, FaultKind::FocusLost);
+            for _ in 0..20 {
+                let report = bundle.runner.tick()?;
+                if bundle.runner.lifecycle() == LifecycleState::Paused
+                    || report.step_outcome == StepOutcome::Interrupted(SignalState::FocusLost)
+                {
+                    break;
+                }
+            }
+            bundle.window.set_foreground(false);
+            let _ = bundle.runner.tick()?;
+            bundle.window.set_foreground(true);
+            if bundle.runner.lifecycle() == LifecycleState::Paused {
+                bundle.runner.resume()?;
+            }
+            for _ in 0..2 {
+                bundle.runner.tick()?;
+            }
+            bundle.runner.stop();
+        }
+        SimScenario::MidHoldStop => {
+            bundle.clock.schedule_fault(120, FaultKind::Stop);
+            for _ in 0..20 {
+                bundle.runner.tick()?;
+                if bundle.runner.lifecycle() == LifecycleState::Idle {
+                    break;
+                }
+            }
+            let _ = bundle.runner.tick()?;
+        }
+        SimScenario::ChaosSoak => unreachable!(),
+    }
+
+    let snapshot = bundle.runner.snapshot();
     Ok(ScenarioReport {
         scenario,
         seed,
-        final_lifecycle: LifecycleState::Idle,
-        final_virtual_ms: 0,
-        tick_count: 0,
-        total_events: 0,
-        final_held_keys: 0,
-        peak_held_keys: 0,
-        trace_sha256: String::new(),
-        timeline: Vec::new(),
+        final_lifecycle: snapshot.lifecycle,
+        final_virtual_ms: snapshot.virtual_ms,
+        tick_count: snapshot.tick_count,
+        total_events: bundle.recorder.total_events(),
+        final_held_keys: bundle.recorder.held_count(),
+        peak_held_keys: bundle.recorder.peak_held_count(),
+        trace_sha256: bundle.recorder.trace_sha256(),
+        timeline: bundle.recorder.events(),
     })
 }
 
