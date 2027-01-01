@@ -13,6 +13,7 @@ ignore = []
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     # External safety boundary: banned hooks, memory readers, DLL injection, kernel drivers (FOUND-01)
     { crate = "rdev", reason = "Uses WH_KEYBOARD_LL global hooks (violates FOUND-01)" },
