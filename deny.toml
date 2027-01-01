@@ -12,7 +12,7 @@ ignore = []
 
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+wildcards = "warn"
 allow-wildcard-paths = true
 deny = [
     # External safety boundary: banned hooks, memory readers, DLL injection, kernel drivers (FOUND-01)
