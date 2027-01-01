@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+disallowed_methods = "deny"
+
+[workspace.dependencies]
+# Core serialization & error handling
+thiserror = "2.0.27"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+ts-rs = { version = "12.0.1", features = ["serde-compat"] }
+
+# Logging & async supervision
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tracing-appender = "0.2.5"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = "0.7.20"
+
+# Atomic persistence, CLI, deterministic offline simulation & safety testing
+tempfile = "3.27.0"
+clap = { version = "4.6.10", features = ["derive"] }
+rand = "0.10.5"
+rand_chacha = "0.10.1"
+sha2 = "0.11.3"
+cargo_metadata = "0.23.1"
+insta = { version = "1.49.0", features = ["json"] }
+
+# Approved Windows platform bindings (restricted to prism-platform-win32 via deny.toml)
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+# Internal workspace crates
+prism-ports = { path = "crates/prism-ports" }
+prism-vision = { path = "crates/prism-vision" }
+prism-plugins-api = { path = "crates/prism-plugins-api" }
+prism-protocol = { path = "crates/prism-protocol" }
+prism-core = { path = "crates/prism-core" }
+prism-platform-win32 = { path = "crates/prism-platform-win32" }
+prism-sim-harness = { path = "crates/prism-sim-harness" }

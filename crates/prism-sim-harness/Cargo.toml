@@ -1,0 +1,34 @@
+[package]
+name = "prism-sim-harness"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "prism-sim"
+path = "src/bin/prism_sim.rs"
+
+[dependencies]
+prism-ports = { workspace = true }
+prism-protocol = { workspace = true }
+prism-vision = { workspace = true }
+prism-plugins-api = { workspace = true }
+prism-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+cargo_metadata = { workspace = true }
+
+[lints]
+workspace = true

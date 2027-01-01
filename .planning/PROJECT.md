@@ -12,7 +12,9 @@ Reliable, zero-setup Windows automation for *Bee Swarm Simulator* — combining 
 
 ### Validated
 
-(None yet — ship to validate)
+- ✓ 100% external safety boundary enforced across all 3 guardrail layers (workspace `safety_boundaries` test suite, strict Clippy lints, `deny.toml` + dual-OS CI) — Phase 1
+- ✓ Clean separation of core decision logic (`prism-core`), pure port traits (`prism-ports`), vision (`prism-vision`), shared IPC DTOs (`prism-protocol` + `ts-rs`), Win32 stub (`prism-platform-win32`), offline 12-hour virtual-clock simulator (`prism-sim-harness`), and headless Vitest `mockIPC` UI shell (`src-tauri` + `src/`) — Phase 1
+- ✓ Extensible `GatherStrategy` and `VisionExtension` plugin trait boundary (`prism-plugins-api`) with zero ML/AI runtime allocations or binaries in v1 lightweight mode — Phase 1
 
 ### Active
 
@@ -21,8 +23,6 @@ Reliable, zero-setup Windows automation for *Bee Swarm Simulator* — combining 
 - [ ] Reliable core gameplay loop: hive claiming/detection, field navigation & gathering patterns, bag-full detection, hive return & honey conversion, character reset
 - [ ] Overnight reliability: global hotkeys (Start / Pause / Stop), automatic stuck/drift detection and recovery, and auto-reconnect on disconnect (including private server / game rejoin links)
 - [ ] Modular bear quest automation engine supporting 8 core progression & repeatable bears in v1: Black Bear, Mother Bear, Brown Bear, Panda Bear, Science Bear, Polar Bear, Bucko Bee, and Riley Bee
-- [ ] Clean separation of core decision logic, screen vision/OCR, Windows input abstraction, and UI so automated offline tests (logic, state machines, UI, saved BSS screenshot fixtures, and dry-run input simulation) catch issues without requiring live Roblox runs after every wave
-- [ ] Extensible module/plugin boundary so optional heavier features (e.g., toggleable local AI/vision gathering) can be added without bloating or slowing down lightweight mode
 - [ ] Public GitHub repository setup and project sync (`PrismMacro`)
 
 ### Out of Scope
@@ -53,12 +53,13 @@ Reliable, zero-setup Windows automation for *Bee Swarm Simulator* — combining 
 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
-| 100% external screen-reading + Windows input architecture | Keeps player accounts safe from Roblox anti-cheat / TOS bans (same boundary as Natro/Revolution/Fuzzy) | — Pending |
+| 100% external screen-reading + Windows input architecture | Keeps player accounts safe from Roblox anti-cheat / TOS bans (same boundary as Natro/Revolution/Fuzzy) | ✓ Good |
 | Standalone Windows desktop app (`.exe` / installer) for v1 | Aimed at wide public adoption by non-programmers who expect zero-setup installation | — Pending |
 | v1 scope: reliable core loop + 8 bears (Black, Mother, Brown, Panda, Science, Polar, Bucko, Riley) + hotkeys/recovery/auto-reconnect | Delivers immediate reason to switch off Natro while keeping v1 focused and shippable | — Pending |
 | Defer AI/vision gathering, Discord webhooks, Puffshrooms, planters, bosses, and Spirit/Onett/Dapper Bear to v2+ | Keeps v1 lightweight and achievable while designing clean module seams up front | — Pending |
-| Decouple logic, vision, input, and UI for automated offline testing | Eliminates manual Roblox testing after every wave; reserves live Roblox checks for milestone checkpoints | — Pending |
+| Decouple logic, vision, input, and UI for automated offline testing | Eliminates manual Roblox testing after every wave; reserves live Roblox checks for milestone checkpoints | ✓ Good |
 | Brand project as **Prism Macro** | Sleek, vision/optics-inspired identity with zero BSS macro collisions on GitHub | ✓ Good |
+| Canonical `prism-*` 8-crate Hexagonal workspace (`prism-ports`, `prism-vision`, `prism-plugins-api`, `prism-protocol`, `prism-core`, `prism-platform-win32`, `prism-sim-harness`, `prism-app`) with Tauri v2 + React 19 + Tailwind v4 dark shell | Enforces compile-time OS isolation, `ts-rs` zero-drift IPC typing, RAII zero-stuck-key `SafeInputController`, and 12-hour offline soak determinism | ✓ Good |
 
 ## Evolution
 
@@ -78,4 +79,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-30 after initialization*
+*Last updated: 2026-12-31 after Phase 1*

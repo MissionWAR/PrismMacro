@@ -1,0 +1,73 @@
+---
+source: crates/prism-sim-harness/tests/trace_snapshots.rs
+expression: report
+---
+{
+  "scenario": "pause-resume",
+  "seed": 5787769093253706034,
+  "finalLifecycle": "Idle",
+  "finalVirtualMs": 1050,
+  "tickCount": 5,
+  "totalEvents": 8,
+  "finalHeldKeys": 0,
+  "peakHeldKeys": 1,
+  "traceSha256": "cb156cee25a3aa261a48ad72779736d2594aaeb2e45ce07ac733175eab0ae8a7",
+  "timeline": [
+    {
+      "virtualMs": 0,
+      "action": {
+        "kind": "keyDown",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 200,
+      "action": {
+        "kind": "keyUp",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 200,
+      "action": {
+        "kind": "keyDown",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 300,
+      "action": {
+        "kind": "keyUp",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 550,
+      "action": {
+        "kind": "keyDown",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 750,
+      "action": {
+        "kind": "keyUp",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 750,
+      "action": {
+        "kind": "keyDown",
+        "key": "A"
+      }
+    },
+    {
+      "virtualMs": 950,
+      "action": {
+        "kind": "keyUp",
+        "key": "A"
+      }
+    }
+  ]
+}

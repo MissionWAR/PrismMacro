@@ -1,0 +1,64 @@
+# cargo-deny v2 policy for Prism Macro (FOUND-01, D-06, D-08)
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+
+[advisories]
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # External safety boundary: banned hooks, memory readers, DLL injection, kernel drivers (FOUND-01)
+    { crate = "rdev", reason = "Uses WH_KEYBOARD_LL global hooks (violates FOUND-01)" },
+    { crate = "device_query", reason = "Global key-state polling outside approved external boundary (violates FOUND-01)" },
+    { crate = "enigo", reason = "Lacks explicit hardware scan-code control required by Roblox (violates FOUND-01)" },
+    { crate = "inputbot", reason = "Uses low-level hooks / non-standard input injection (violates FOUND-01)" },
+    { crate = "interception", reason = "Kernel input driver violates 100% external boundary (violates FOUND-01)" },
+    { crate = "read-process-memory", reason = "Memory reading violates 100% external boundary (violates FOUND-01)" },
+    { crate = "process-memory", reason = "Memory reading violates 100% external boundary (violates FOUND-01)" },
+    { crate = "dll-syringe", reason = "DLL injection violates 100% external boundary (violates FOUND-01)" },
+    { crate = "retour", reason = "API hooking violates 100% external boundary (violates FOUND-01)" },
+    { crate = "detour", reason = "API hooking violates 100% external boundary (violates FOUND-01)" },
+    { crate = "minhook", reason = "API hooking violates 100% external boundary (violates FOUND-01)" },
+
+    # v1 lightweight boundary: zero ML/AI/OpenCV crates in default builds (D-08)
+    { crate = "ort", reason = "ML runtime forbidden in v1 default lightweight builds (D-08)" },
+    { crate = "opencv", reason = "C++ OpenCV forbidden in v1 default lightweight builds (D-08)" },
+    { crate = "candle-core", reason = "ML runtime forbidden in v1 default lightweight builds (D-08)" },
+    { crate = "tch", reason = "LibTorch forbidden in v1 default lightweight builds (D-08)" },
+
+    # Approved external Win32 crates strictly isolated to prism-platform-win32 (D-08).
+    # Tauri v2's internal Windows stack directly depends on `windows` on x86_64-pc-windows-msvc;
+    # `prism-platform-win32` remains the sole workspace member allowed to depend on `windows`.
+    { crate = "windows", wrappers = ["prism-platform-win32", "tao", "tauri", "tauri-runtime", "tauri-runtime-wry", "webview2-com", "webview2-com-sys", "wry"] },
+    { crate = "xcap", wrappers = ["prism-platform-win32"] },
+    { crate = "windows-capture", wrappers = ["prism-platform-win32"] },
+]
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

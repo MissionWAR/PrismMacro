@@ -9,10 +9,10 @@ Requirements for initial release. Each maps to roadmap phases.
 
 ### Foundation, Safety & Offline Testability
 
-- [ ] **FOUND-01**: Application runs 100% externally using Windows screen capture and standard OS input without reading Roblox memory, injecting DLLs, or installing kernel drivers
-- [ ] **FOUND-02**: Developer and CI can run automated offline unit, state-machine, and 12-hour virtual-clock dry-run tests with zero stuck keys without launching Roblox
+- [x] **FOUND-01**: Application runs 100% externally using Windows screen capture and standard OS input without reading Roblox memory, injecting DLLs, or installing kernel drivers
+- [x] **FOUND-02**: Developer and CI can run automated offline unit, state-machine, and 12-hour virtual-clock dry-run tests with zero stuck keys without launching Roblox
 - [ ] **FOUND-03**: Developer and CI can verify vision and OCR detectors automatically against versioned multi-DPI and day/night BSS screenshot fixtures
-- [ ] **FOUND-04**: Developer and CI can verify desktop UI views and IPC commands headlessly using mocked backend state
+- [x] **FOUND-04**: Developer and CI can verify desktop UI views and IPC commands headlessly using mocked backend state
 
 ### DPI-Aware Vision & OCR
 
@@ -94,10 +94,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| FOUND-01 | Phase 1 | Pending |
-| FOUND-02 | Phase 1 | Pending |
+| FOUND-01 | Phase 1 | Complete |
+| FOUND-02 | Phase 1 | Complete |
 | FOUND-03 | Phase 2 | Pending |
-| FOUND-04 | Phase 1 | Pending |
+| FOUND-04 | Phase 1 | Complete |
 | VISN-01 | Phase 5 | Pending |
 | VISN-02 | Phase 2 | Pending |
 | VISN-03 | Phase 2 | Pending |

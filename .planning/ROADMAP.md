@@ -12,7 +12,7 @@ Prism Macro delivers an open-source, 100% external Windows desktop automation ap
 
 Decimal phases appear between their surrounding integers in numeric order.
 
-- [ ] **Phase 1: Workspace Foundation, External Safety Boundary & Offline Test Harness** - Hexagonal Cargo workspace, 100% external safety CI checks, `SafeInputController` + 12-hour virtual-clock dry-run harness, and headless UI `mockIPC` shell
+- [x] **Phase 1: Workspace Foundation, External Safety Boundary & Offline Test Harness** - Hexagonal Cargo workspace, 100% external safety CI checks, `SafeInputController` + 12-hour virtual-clock dry-run harness, and headless UI `mockIPC` shell (completed 2026-12-31)
 - [ ] **Phase 2: DPI-Aware Vision Pipeline, HUD Detectors & Offline Quest OCR** - Pure-Rust `ViewportMapper`, day/night HUD & disconnect detectors, bundled `ocrs` scrolling Quest Log stitcher, and versioned multi-DPI fixture suite
 - [ ] **Phase 3: Hive Claiming, 17-Field Navigation & Movespeed/Haste Engine** - Hive slots 1–6 claim/normalization, Cannon+Glider & ground-walk routes to all 17 fields across 6 bee gates, and dynamic movespeed/Haste scaling
 - [ ] **Phase 4: Gathering Patterns, Drift Compensation & Hive Conversion Loop** - Sprinkler placement, 5 geometric patterns via `GatherStrategy` seam, Saturator + wall/corner drift compensation, hive return, and balloon conversion loop
@@ -33,7 +33,32 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Running `cargo test` executes offline unit tests, state-machine transitions, and a 12-hour `VirtualClock` dry-run soak test through `SafeInputController` with zero stuck keys across normal stops, pauses, and simulated panics
   3. Running the frontend test suite renders desktop shell views and verifies typed IPC commands and event streams headlessly via `mockIPC` without launching the native backend or Roblox
   4. The `GatherStrategy` plugin trait boundary compiles cleanly with zero ML/AI runtime allocations or binaries in v1 lightweight mode
-**Plans**: TBD
+**Plans:** 10/10 plans complete
+
+Plans:
+**Wave 1**
+- [x] 01-01-PLAN.md — Establish Hexagonal Cargo workspace spine, safety guardrail configs (`clippy.toml`, `deny.toml`), pure port/vision/plugin/Win32-stub crates & Walking Skeleton contract (`01-SKELETON.md`)
+- [x] 01-02-PLAN.md — Initialize `pnpm`, Vite 8, React 19, Tailwind v4 dark OKLCH theme, `shadcn/ui` Base UI primitives & Vitest `jsdom`/`mockIPC` harness
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 01-03-PLAN.md — Implement `prism-protocol` shared IPC DTOs, `ts-rs` TypeScript export (`src/types/generated/`) & CRLF-normalized drift guard
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 01-04-PLAN.md — Implement `prism-core` RAII `SafeInputController` (LIFO held-key ledger + `Drop` cleanup) & Lifecycle/Gameplay `EngineRunner` wired to `StubGatherStrategy`
+- [x] 01-05-PLAN.md — Implement typed frontend IPC wrapper (`src/lib/ipc.ts`), Zustand snapshot & 500-entry FIFO log ring-buffer store (`macroStore.ts`) & `mockIPC` contract tests
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 01-06-PLAN.md — Implement `prism-core` atomic TOML `ConfigStore` with `%APPDATA%/PrismMacro/profiles/`, `portable.flag` override & path-traversal profile-name guard
+- [x] 01-07-PLAN.md — Build dark-mode 7-section desktop shell (`App.tsx`, sidebar, transport controls, live snapshot, capped log stream, error/deferred states) & headless Vitest UI suite
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 01-08-PLAN.md — Build `prism-sim-harness` fault-injecting `VirtualClock`, `RecordingInputDriver`, `prism-sim` CLI, `insta` golden trace snapshots & seeded 12-hour chaos soak test
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 01-09-PLAN.md — Wire Tauri v2 desktop composition root (`src-tauri/`, `com.prismmacro.app`, `--dry-run`, `<= 10 Hz` `prism://snapshot` & `prism://log`, `Result<T, IpcError>` commands)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 01-10-PLAN.md — Implement Layer 1 `cargo_metadata`/source safety boundary suite (`safety_boundaries.rs`) & dual-OS GitHub Actions CI (`.github/workflows/ci.yml`) with full-workspace verification
 
 ### Phase 2: DPI-Aware Vision Pipeline, HUD Detectors & Offline Quest OCR
 **Goal**: Extract reliable structured gameplay state and complete 8+ quest logs from BSS frames across resolutions, Windows DPI scales, and day/night lighting using pure-Rust vision and bundled offline OCR verified against versioned screenshot fixtures.
@@ -132,7 +157,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 0/TBD | Not started | - |
+| 1. Workspace Foundation, External Safety Boundary & Offline Test Harness | 10/10 | Complete    | 2026-12-31 |
 | 2. DPI-Aware Vision Pipeline, HUD Detectors & Offline Quest OCR | 0/TBD | Not started | - |
 | 3. Hive Claiming, 17-Field Navigation & Movespeed/Haste Engine | 0/TBD | Not started | - |
 | 4. Gathering Patterns, Drift Compensation & Hive Conversion Loop | 0/TBD | Not started | - |

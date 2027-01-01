@@ -1,0 +1,73 @@
+---
+source: crates/prism-sim-harness/tests/trace_snapshots.rs
+expression: report
+---
+{
+  "scenario": "focus-loss",
+  "seed": 5787769093253706034,
+  "finalLifecycle": "Idle",
+  "finalVirtualMs": 800,
+  "tickCount": 5,
+  "totalEvents": 8,
+  "finalHeldKeys": 0,
+  "peakHeldKeys": 1,
+  "traceSha256": "a452987e2275a3093979f129064c40a78f7bcdba88baa5e0910e83c2bee01a17",
+  "timeline": [
+    {
+      "virtualMs": 0,
+      "action": {
+        "kind": "keyDown",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 200,
+      "action": {
+        "kind": "keyUp",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 200,
+      "action": {
+        "kind": "keyDown",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 400,
+      "action": {
+        "kind": "keyUp",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 400,
+      "action": {
+        "kind": "keyDown",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 500,
+      "action": {
+        "kind": "keyUp",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 500,
+      "action": {
+        "kind": "keyDown",
+        "key": "A"
+      }
+    },
+    {
+      "virtualMs": 700,
+      "action": {
+        "kind": "keyUp",
+        "key": "A"
+      }
+    }
+  ]
+}

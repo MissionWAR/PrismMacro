@@ -1,0 +1,129 @@
+---
+source: crates/prism-sim-harness/tests/trace_snapshots.rs
+expression: report
+---
+{
+  "scenario": "quick-gather",
+  "seed": 5787769093253706034,
+  "finalLifecycle": "Idle",
+  "finalVirtualMs": 1800,
+  "tickCount": 10,
+  "totalEvents": 16,
+  "finalHeldKeys": 0,
+  "peakHeldKeys": 1,
+  "traceSha256": "9686864589831575e740cb25032ec957579d8a23036b1055f145d5e01bc591bb",
+  "timeline": [
+    {
+      "virtualMs": 0,
+      "action": {
+        "kind": "keyDown",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 200,
+      "action": {
+        "kind": "keyUp",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 200,
+      "action": {
+        "kind": "keyDown",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 400,
+      "action": {
+        "kind": "keyUp",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 400,
+      "action": {
+        "kind": "keyDown",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 600,
+      "action": {
+        "kind": "keyUp",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 600,
+      "action": {
+        "kind": "keyDown",
+        "key": "A"
+      }
+    },
+    {
+      "virtualMs": 800,
+      "action": {
+        "kind": "keyUp",
+        "key": "A"
+      }
+    },
+    {
+      "virtualMs": 900,
+      "action": {
+        "kind": "keyDown",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 1100,
+      "action": {
+        "kind": "keyUp",
+        "key": "W"
+      }
+    },
+    {
+      "virtualMs": 1100,
+      "action": {
+        "kind": "keyDown",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 1300,
+      "action": {
+        "kind": "keyUp",
+        "key": "D"
+      }
+    },
+    {
+      "virtualMs": 1300,
+      "action": {
+        "kind": "keyDown",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 1500,
+      "action": {
+        "kind": "keyUp",
+        "key": "S"
+      }
+    },
+    {
+      "virtualMs": 1500,
+      "action": {
+        "kind": "keyDown",
+        "key": "A"
+      }
+    },
+    {
+      "virtualMs": 1700,
+      "action": {
+        "kind": "keyUp",
+        "key": "A"
+      }
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+[package]
+name = "prism-core"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prism-ports = { workspace = true }
+prism-protocol = { workspace = true }
+prism-vision = { workspace = true }
+prism-plugins-api = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+toml = { workspace = true }
+tempfile = { workspace = true }
